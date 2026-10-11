@@ -1,0 +1,19 @@
+# 视频信息
+yt-dlp --js-runtimes deno --cookies .\cookies.txt --proxy "http://127.0.0.1:8080" --list-formats ""
+
+# 下载视频
+yt-dlp --js-runtimes deno --cookies .\cookies.txt --proxy "http://127.0.0.1:8080" --format bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4] --concurrent-fragments 16 --paths "$HOME\Downloads" ""
+
+# 在线播放
+mpv --http-proxy=http://127.0.0.1:8080 --ytdl-raw-options-append=proxy=http://127.0.0.1:8080 --ytdl-raw-options-append=cookies=.\cookies.txt --http-header-fields="referer: https://" ""
+
+
+# mpv ffmpeg更新地址 mpv-x86_64-v3 ffmpeg-x86_64-v3
+https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest
+
+# yt-dlp更新地址 yt-dlp.exe
+https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest
+
+# deno更新地址
+https://dl.deno.land/release-latest.txt
+https://dl.deno.land/release/v2.9.7/deno-x86_64-pc-windows-msvc.zip

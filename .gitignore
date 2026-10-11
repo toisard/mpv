@@ -1,0 +1,14 @@
+*
+!*/
+!.gitignore
+
+!portable_config/fonts.conf
+!portable_config/mpv.conf
+!portable_config/input.conf
+
+!portable_config/obs.conf
+!portable_config/screenshot.conf
+!portable_config/watch.conf
+!portable_config/常用命令.txt
+
+!portable_config/scripts/*
