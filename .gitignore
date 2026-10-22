@@ -12,3 +12,11 @@
 !portable_config/常用命令.txt
 
 !portable_config/scripts/*
+
+!portable_config/vs/
+!portable_config/vs/**
+
+!doc/vapoursynth.md
+
+!installer/install-vapoursynth.ps1
+!installer/uninstall-vapoursynth.ps1
