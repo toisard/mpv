@@ -2,6 +2,8 @@
 !*/
 !.gitignore
 
+!/README.md
+
 !portable_config/fonts.conf
 !portable_config/mpv.conf
 !portable_config/input.conf
@@ -13,8 +15,9 @@
 
 !portable_config/scripts/*
 
-!portable_config/vs/
-!portable_config/vs/**
+# 着色器只跟踪说明文档，.glsl 本体不入库
+!portable_config/shaders/README.md
+!portable_config/shaders/*/README.md
 
 !doc/vapoursynth.md
 
