@@ -15,6 +15,9 @@
 
 !portable_config/scripts/*
 
+# 缩略图解码 DLL（不能放 scripts/：mpv 会把那里的 .dll 当 cplugin 加载）
+!portable_config/plugins/thumbdec.dll
+
 # 脚本配置（script-opts）
 !portable_config/script-opts/thumbpreview.conf
 
@@ -26,3 +29,8 @@
 
 !installer/install-vapoursynth.ps1
 !installer/uninstall-vapoursynth.ps1
+
+# Rust 源码：缩略图解码 DLL（crates/thumbdec）
+!crates/
+!crates/**
+crates/thumbdec/target/

@@ -2,7 +2,7 @@
 --
 -- 在进度条上悬停时显示视频缩略图预览。
 --
--- 版本: 1.9.3（脚本内 VERSION；启动时与 CACHE_VERSION 一起写入日志，
+-- 版本: 1.13.0（脚本内 VERSION；启动时与 CACHE_VERSION 一起写入日志，
 --        可用 script-message thumbpreview-version 查询）
 --
 -- 工作流程:
@@ -14,9 +14,13 @@
 --      生成中已写出的页可以立即预览，无 VTT 时按 interval 估算映射。
 --      keep_cache=no 时，切换视频或退出 mpv 会立即删除本次缓存目录
 --      （目录正被其它 mpv 实例使用时跳过删除）。
---   3. 悬停时把当前页解码成 page_<pid>_<页名>.bgra（每页一份、永不复写），
---      再用 overlay-add 按 offset/stride 裁出图块；页内移动 0 延迟，
---      保留最近几页避免来回切页时反复解码，鼠标离开立即删除。
+--   3. 悬停时把当前页的图块交给 overlay-add；默认用进程内的 thumbdec.dll
+--      直接解 JPEG 页（首次 ~6–8ms、命中页缓存 ~0.9ms、预取相邻页 ~1.6ms），
+--      DLL 不可用时回退到 ffmpeg 子进程（首次 ~75-85ms，其中 ~48ms 是启动），
+--      然后再按 offset/stride 裁出图块；生成中每页一份（page_<pid>_<页名>.bgra，保留最近几页）；
+--      完整缓存后只用一个 page_<pid>.bgra（换页覆盖、不预解码）；
+--      页内移动 0 延迟，鼠标离开立即删除。
+--      缩略图上方不再绘制任何文字（不再有时间标签/“生成中…”占位）。
 --   4. 监听 mouse-pos / OSC 悬停信息，把鼠标位置换算成时间点；
 --      抽帧期间 ffmpeg -progress 写进度文件，脚本轮询后显示 OSD 百分比。
 --
@@ -34,14 +38,14 @@ local msg = require "mp.msg"
 local utils = require "mp.utils"
 local opt = require "mp.options"
 
-local VERSION = "1.9.3"        -- 插件版本（改动行为时递增）
+local VERSION = "1.13.0"       -- 插件版本（改动行为时递增）
 
 local o = {
     enabled = true,            -- 是否启用
     interval = 1,              -- 缩略图间隔（秒）
     thumb_size = 2.5,          -- 缩略图宽度（英寸）；按 96 DPI 换算像素，高度按 16:9 自动计算
     cols = 10,                 -- 每张大图一行放几张
-    rows = 4,                  -- 每张大图放几行
+    rows = 10,                 -- 每张大图放几行
     max_height_ratio = 0.30,   -- 预览图高度最多占窗口高度的比例
     margin = 8,                -- 预览图与进度条的间距
     generate_on_load = true,   -- 载入文件后立即在后台生成
@@ -50,11 +54,15 @@ local o = {
     cache_low_mb = 512,        -- 清理后降到的大小（MB）；0 = 清到空
     keep_cache = true,         -- 是否保留缓存；false = 切视频/退出时立即删除本次缓存目录
     jpeg_quality = 4,          -- 缓存页 JPEG 质量（2~31；越小画质越好、文件越大）
-    prefetch_page = true,      -- 悬停后后台预解码下一页
+    fast_decode = true,        -- 抽帧加速：跳过环路滤波 + 快速缩放（缩略图尺寸下几乎无差）
+    decoder = "auto",          -- JPEG 页解码器：auto = 有 thumbdec.dll 就用；dll / ffmpeg
+    dll_cache_mb = 64,         -- thumbdec.dll 页缓存预算（MB）；实际上限按页大小自适应
+    dll_cache_pages = 4,       -- 自适应上限：最多为单页大小的几倍（受 budget 限制）
+    dll_prefetch = true,       -- 是否在线程里预解码相邻页（多线程）
+    dll_path = "",             -- thumbdec.dll 路径；留空 = ~~/plugins/thumbdec.dll 等默认位置
     ffmpeg = "",               -- ffmpeg 路径；留空 = 自动查找
     fallback = "auto",         -- 没有 OSC 悬停信息时是否用鼠标坐标估算：auto / always / never
     fallback_band = 90,        -- 估算模式下，窗口底部多少像素算作进度条区域
-    show_time = false,         -- 在预览图上方额外显示时间
     show_status = true,        -- 生成时显示 OSD 提示
     overlay_id = 63,           -- overlay-add 使用的 id (0..63)
     debug = false,             -- 默认输出调试日志
@@ -67,7 +75,6 @@ local function even(n)
 end
 
 local CACHE_VERSION = 7     -- 缓存格式版本，改动生成逻辑时请 +1
-local ASS_OVERLAY_Z = 1100  -- 时间标签的 OSD 层级（OSC 是 1000）
 
 -- 缓存页格式：MJPEG。同样内容下比 BGRA 小一个数量级，代价是显示前需要解码。
 local PAGE_EXT = "jpg"
@@ -81,7 +88,8 @@ local PAGE_QUALITY = 4      -- mjpeg -q:v 的默认值（可被 jpeg_quality 覆
 local PID = (utils.getpid and utils.getpid())
     or math.floor(mp.get_property_number("pid") or 0)
 local PAGE_PREFIX = string.format("page_%d_", PID)
-local PAGE_KEEP = 4          -- 同时保留的临时页数量（超出按最久未用淘汰）
+local SINGLE_FILE = string.format("page_%d.bgra", PID)  -- 完整缓存后的唯一临时图块
+local PAGE_KEEP = 4          -- 生成期间保留的临时页数量（超出按最久未用淘汰）
 
 local function page_file(page)
     return PAGE_PREFIX .. page .. ".bgra"
@@ -99,8 +107,8 @@ local thumb_in = tonumber(o.thumb_size)
 if thumb_in and thumb_in > 0 then
     THUMB_W = math.floor(thumb_in * PX_PER_INCH + 0.5)
 else
-    msg.warn("thumb_size 需填写英寸（如 2.5），当前值 %q 已忽略，使用默认 2.5",
-        tostring(o.thumb_size))
+    msg.warn(string.format("thumb_size 需填写英寸（如 2.5），当前值 %q 已忽略，使用默认 2.5",
+        tostring(o.thumb_size)))
 end
 -- 先限幅宽度，再用最终宽度算高度，保证任何输入下都是 16:9；宽度取偶数供 4:2:2 编码
 THUMB_W = even(math.max(64, math.min(1920, THUMB_W)))
@@ -110,11 +118,49 @@ o.cache_low_mb = math.max(0, math.floor(tonumber(o.cache_low_mb) or 512))
 if o.cache_low_mb > o.cache_limit_mb then o.cache_low_mb = o.cache_limit_mb end
 if type(o.keep_cache) ~= "boolean" then o.keep_cache = true end
 o.jpeg_quality = math.max(2, math.min(31, math.floor(tonumber(o.jpeg_quality) or PAGE_QUALITY)))
-if type(o.prefetch_page) ~= "boolean" then o.prefetch_page = true end
-o.cols = math.max(1, math.min(50, math.floor(tonumber(o.cols) or 10)))
-o.rows = math.max(1, math.min(50, math.floor(tonumber(o.rows) or 4)))
+if type(o.fast_decode) ~= "boolean" then o.fast_decode = true end
+if o.decoder ~= "dll" and o.decoder ~= "ffmpeg" then o.decoder = "auto" end
+o.dll_cache_mb = math.max(8, math.min(1024, math.floor(tonumber(o.dll_cache_mb) or 64)))
+o.dll_cache_pages = math.max(1, math.min(32, math.floor(tonumber(o.dll_cache_pages) or 4)))
+if type(o.dll_prefetch) ~= "boolean" then o.dll_prefetch = true end
+
+-- 每页网格范围：1–20。
+-- 20×20 在 240×135 下已经是 13MP（BGRA 约 52MB），再大只会增加解码/内存压力，
+-- 而不会提高进度条上的实际分辨率（一页覆盖的时间跨度只会变短）。
+local MIN_GRID, MAX_GRID = 1, 20
+
+local function clamp_grid(name, value, default)
+    local raw = tonumber(value)
+    if not raw then
+        msg.warn(string.format("%s 需填写数字，当前值 %q 已忽略，使用默认 %d",
+            name, tostring(value), default))
+        return default
+    end
+    local n = math.floor(raw)
+    if n < MIN_GRID then
+        msg.warn(string.format("%s=%s 小于下限 %d，已按 %d 使用",
+            name, tostring(value), MIN_GRID, MIN_GRID))
+        return MIN_GRID
+    elseif n > MAX_GRID then
+        msg.warn(string.format("%s=%s 超过上限 %d，已按 %d 使用",
+            name, tostring(value), MAX_GRID, MAX_GRID))
+        return MAX_GRID
+    end
+    return n
+end
+
+o.cols = clamp_grid("cols", o.cols, 10)
+o.rows = clamp_grid("rows", o.rows, 10)
 o.overlay_id = math.max(0, math.min(63, math.floor(tonumber(o.overlay_id) or 63)))
 if o.fallback ~= "always" and o.fallback ~= "never" then o.fallback = "auto" end
+
+-- 单页 BGRA 大小 = (cols×tw) × (rows×th) × 4；太大时解码/临时文件都会变重
+local sheet_mb = (o.cols * THUMB_W) * (o.rows * THUMB_H) * 4 / (1024 * 1024)
+if sheet_mb > 32 then
+    msg.warn(string.format(
+        "缩略图网格 %dx%d → 单页 BGRA 约 %.0f MB；建议降低 cols/rows 或 thumb_size",
+        o.cols, o.rows, sheet_mb))
+end
 
 -- 小工具 -----------------------------------------------------------------
 
@@ -154,6 +200,103 @@ local function join(...)
 end
 
 local IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+-- 进程内 JPEG 解码（thumbdec.dll）-----------------------------------------
+--
+-- 只做一件事：JPEG 页 -> 240×135 BGRA 图块。以前的路径是每次悬停都启动
+-- 一个 ffmpeg.exe（启动 ~48ms + 解码 ~16ms）；本 DLL 在同一进程内解码，
+-- 首次约 7ms，命中页缓存后约 0.9ms（主要是原子写图块）。
+-- 加载失败 / decoder=ffmpeg / 非 LuaJIT 构建时自动走原来的 ffmpeg 路径。
+local dll            -- ffi 载入后的库；nil = 不可用
+local dll_fails = 0
+
+local function init_dll()
+    if o.decoder == "ffmpeg" then return end
+    local ok, ffi = pcall(require, "ffi")
+    if not ok then
+        if o.decoder == "dll" then
+            msg.warn("thumbdec: 当前 mpv 没有 LuaJIT ffi，无法使用 DLL，改用 ffmpeg")
+        end
+        return
+    end
+
+    -- 依次尝试：显式路径 / ~~/plugins / ~~ 根目录 / 脚本目录的上一级。
+    -- 注意不能放在 scripts/ 下：mpv 会把那里的 .dll 当成 cplugin 加载并报错。
+    local candidates = {}
+    if o.dll_path ~= "" then
+        candidates[#candidates + 1] = expand(o.dll_path) or o.dll_path
+    end
+    for _, rel in ipairs({ "~~/plugins/thumbdec.dll", "~~/thumbdec.dll" }) do
+        local p = expand(rel)
+        if p then candidates[#candidates + 1] = p end
+    end
+    local src = debug.getinfo(1, "S").source
+    if src:sub(1, 1) == "@" then src = src:sub(2) end
+    local script_dir = src:match("^(.*)[/\\][^/\\]+$")
+    if script_dir then
+        candidates[#candidates + 1] = script_dir .. "/../plugins/thumbdec.dll"
+        candidates[#candidates + 1] = script_dir .. "/../thumbdec.dll"
+    end
+
+    local path
+    for _, p in ipairs(candidates) do
+        local info = utils.file_info(p)
+        if info and info.is_file then path = p break end
+    end
+    if not path then
+        if o.decoder == "dll" then
+            msg.warn("thumbdec: 找不到 thumbdec.dll，改用 ffmpeg")
+        else
+            dbg("thumbdec: 未安装 DLL，使用 ffmpeg")
+        end
+        return
+    end
+    -- 脚本热重载时 cdef 会重复定义，忽略即可
+    pcall(ffi.cdef, [[
+        int32_t td_render_tile(const char* page, int32_t x, int32_t y,
+                               int32_t w, int32_t h, const char* out);
+        int32_t td_preload(const char* page);
+        int32_t td_preload_async(const char* page);
+        void    td_clear(void);
+        void    td_set_limits(int32_t budget_mb, int32_t max_pages);
+        int64_t td_cache_bytes(void);
+        int32_t td_cache_pages(void);
+        int32_t td_api_version(void);
+        const char* td_version(void);
+    ]])
+    local loaded, lib = pcall(ffi.load, path)
+    if not loaded then
+        msg.warn(string.format("thumbdec: 加载失败: %s", tostring(lib)))
+        return
+    end
+    -- API 版本不符（旧 DLL）时放弃，避免调用签名不匹配
+    local api_ok, api = pcall(function() return lib.td_api_version() end)
+    if not api_ok or api < 2 then
+        msg.warn("thumbdec: DLL 版本过旧（需要 API 2），改用 ffmpeg")
+        return
+    end
+    dll = lib
+    pcall(function() lib.td_set_limits(o.dll_cache_mb, o.dll_cache_pages) end)
+    local ver = "thumbdec"
+    pcall(function() ver = ffi.string(lib.td_version()) end)
+    msg.warn(string.format("解码器: %s（%s）", ver, path))
+end
+
+init_dll()
+
+-- 相邻页预解码（DLL 内部开线程；单张 JPEG 本身无法并行）
+local function prefetch_neighbors(session, page)
+    if not (dll and o.dll_prefetch) then return end
+    local idx = tonumber(page:match("^sheet_(%d+)$"))
+    if not idx then return end
+    for _, delta in ipairs({ 1, -1 }) do
+        local i = idx + delta
+        if i >= 0 then
+            local src = join(session.dir, string.format("sheet_%03d.%s", i, PAGE_EXT))
+            if utils.file_info(src) then dll.td_preload_async(src) end
+        end
+    end
+end
 
 -- 用 mpv 自己的 subprocess 执行外部命令。
 -- 不能用 os.execute：mpv 是 GUI 程序（无控制台），os.execute 每调一次
@@ -266,11 +409,19 @@ local S = {
     hover = nil,     -- { time = 秒, anchor = 预览图底边 y }
     showing = false,
     sig = nil,       -- 上一次 overlay 的签名，避免重复 overlay-add
-    label_shown = false,
     scale_ok = true, -- 当前 mpv 的 overlay-add 是否支持 dw/dh
     last_cue = nil,  -- 上一次打印调试日志的 cue 键（page:x:y），避免爬鼠标时刷屏
-    waiting_shown = false, -- 是否正在显示“生成中…”占位
     last_waiting = nil, -- 上一次记录“等待生成”的页名
+    retry_timer = nil, -- 生成/解码期间定时重试（避免缩略图卡在上一张）
+    gen_started = false, -- 本次会话是否尝试过生成（用于判断残缺缓存）
+    page_key = nil,    -- 最近请求的页名（用于判断是否在快速扫动）
+    page_change_at = 0, -- 最近一次请求页变化的时间
+    prev_change_at = 0, -- 上一次请求页变化的时间
+    tile_key = nil,    -- 当前 page_<pid>.bgra 里是哪个图块，避免重复写盘
+    prefetch_page = nil, -- 已为哪一页启动过相邻页预解码
+    page_bgra = nil,   -- 完整缓存模式：当前页的 BGRA 数据（内存）
+    page_bgra_key = nil, -- 内存里是哪一页
+    err_pages = {},    -- 已报过错的页（避免鼠标移动时反复刷日志）
 }
 
 local gen = {
@@ -291,24 +442,27 @@ local page_io = {
     failed_page = nil, -- 最近一次解码失败的页名
     failed_at = 0,    -- 失败时间（mp.get_time），用于短暂冷却
     active = false,   -- 磁盘上是否有本进程的临时页（决定离开时要不要扫目录）
-    pf_token = 0,     -- 预取世代号
-    pf_proc = nil,    -- 预取进程
-    pf_page = nil,    -- 正在预取的页名
 }
 
 -- 失败后悬停触发的自动重试冷却：避免“每次鼠标移动都重起 ffmpeg”
 local RETRY_COOLDOWN = 30
+
+-- 生成中悬停在未完成区域时的重试间隔（页写出后鼠标不动也能自动显示）
+local RETRY_DELAY = 0.4
+
+-- 快速扫动进度条时不要每换一页就起 ffmpeg（否则解码进程刷屏，播放/预览都卡）：
+-- 短时间内多次换页 = 扫动中；鼠标停在同一页 PAGE_SETTLE 秒后才开始解码。
+-- 长视频一页只占进度条几像素，移动时换页非常频繁，0.35s 能避免“一页一个进程”。
+local SCRUB_WINDOW = 0.5
+local PAGE_SETTLE = 0.35
 
 local function mark_failed(session)
     gen.failed_key = session and session.key
     gen.failed_at = mp.get_time()
 end
 
-local ass_overlay = mp.create_osd_overlay("ass-events")
-local ass_waiting = mp.create_osd_overlay("ass-events")   -- “生成中…”占位
-
--- 前置声明（update_hover / render_preview 会用到）
-local ensure_generated, generate, ensure_page_bgra
+-- 前置声明（update_hover / render_preview 会用到；schedule_retry 与 render_preview 互相引用）
+local ensure_generated, generate, ensure_page_bgra, render_preview, schedule_retry
 
 -- VTT --------------------------------------------------------------------
 
@@ -365,43 +519,32 @@ end
 
 -- 显示 / 隐藏 -------------------------------------------------------------
 
-local function remove_label()
-    if S.label_shown then
-        ass_overlay:remove()
-        S.label_shown = false
-    end
-end
-
-local function hide_waiting()
-    if S.waiting_shown then
-        ass_waiting:remove()
-        S.waiting_shown = false
-    end
-end
-
-local function show_waiting(dim, px, py, dw)
-    ass_waiting.data = string.format("{\\an2\\pos(%.1f,%.1f)\\fs18\\bord2\\shad0}生成中…",
-        px + dw / 2, math.max(2, py - 6))
-    ass_waiting.res_x = dim.w
-    ass_waiting.res_y = dim.h
-    ass_waiting.z = ASS_OVERLAY_Z + 1
-    ass_waiting:update()
-    S.waiting_shown = true
-end
-
 local function hide_preview()
     if S.showing then
         mp.command_native({"overlay-remove", tostring(o.overlay_id)})
         S.showing = false
         S.sig = nil
     end
-    remove_label()
-    hide_waiting()
+    if S.retry_timer then
+        S.retry_timer:kill()
+        S.retry_timer = nil
+    end
+end
+
+-- 生成/解码期间定时重试：目标页写出或解码完成后，即使鼠标不再移动也能刷新
+schedule_retry = function(delay)
+    if S.retry_timer or not S.hover then return end
+    S.retry_timer = mp.add_timeout(delay or RETRY_DELAY, function()
+        S.retry_timer = nil
+        if S.hover then render_preview() end
+    end)
 end
 
 -- 删除本进程的临时页文件（鼠标离开 / 切文件 / 退出 / 重建缓存时调）
 local function remove_page_files(dir)
     if dir then
+        os.remove(join(dir, SINGLE_FILE))
+        os.remove(join(dir, SINGLE_FILE .. ".tmp"))
         local names = utils.readdir(dir, "files") or {}
         local plen = #PAGE_PREFIX
         for _, name in ipairs(names) do
@@ -414,30 +557,29 @@ local function remove_page_files(dir)
     page_io.order = {}
     page_io.failed_page = nil
     page_io.active = false
+    S.tile_key = nil
+    S.prefetch_page = nil   -- 离开后下次悬停可重新预热相邻页
+    S.page_bgra = nil
+    S.page_bgra_key = nil
 end
 
 -- 取消进行中的解码/预取（切文件、离开、重建时用）
 -- 被中止的子进程可能留下半写的页文件，随后的 remove_page_files 会一并删掉。
 local function cancel_page_io()
     page_io.token = page_io.token + 1
-    page_io.pf_token = page_io.pf_token + 1
     if page_io.proc then
         mp.abort_async_command(page_io.proc)
         page_io.proc = nil
     end
-    if page_io.pf_proc then
-        mp.abort_async_command(page_io.pf_proc)
-        page_io.pf_proc = nil
-    end
     page_io.pending = nil
-    page_io.pf_page = nil
 end
 
 -- 删掉本进程所有临时页；dir 缺省为当前会话目录
 -- 鼠标每次离开进度条都会走到这里，无页时直接返回，不做目录扫描。
 local function release_all_pages(dir)
-    local busy = page_io.active or page_io.proc or page_io.pf_proc
+    local busy = page_io.active or page_io.proc
         or page_io.pending or next(page_io.ready) ~= nil
+        or S.tile_key ~= nil   -- DLL 路径不在 page_io 里，用单文件标记判断
     if not busy then
         S.last_waiting = nil
         return
@@ -450,34 +592,6 @@ end
 local function leave_preview()
     hide_preview()
     release_all_pages()
-end
-
-local function update_label(dim, px, py, dw, dh, time)
-    if not o.show_time then
-        remove_label()
-        return
-    end
-
-    local text = mp.format_time(time)
-    local escaped = mp.command_native({"escape-ass", text}) or text
-    local fs = clamp(math.floor(dh * 0.16), 12, 32)
-
-    local lx = px + dw / 2
-    local ly = py - 4
-    local an = 2 -- 底边居中，文字在预览图上方
-    if ly < fs + 4 then
-        -- 上方放不下就放到图片下方
-        ly = py + dh + 4
-        an = 8
-    end
-
-    ass_overlay.data = string.format("{\\an%d\\pos(%.1f,%.1f)\\fs%d\\bord2\\shad0}%s",
-        an, lx, ly, fs, escaped)
-    ass_overlay.res_x = dim.w
-    ass_overlay.res_y = dim.h
-    ass_overlay.z = ASS_OVERLAY_Z
-    ass_overlay:update()
-    S.label_shown = true
 end
 
 local function preview_anchor_from_dim(dim)
@@ -524,7 +638,53 @@ local function preview_layout(dim, meta, hov)
     return px, py, dw, dh
 end
 
-local function draw_preview(dim, hov, meta, cue, raw, px, py, dw, dh)
+-- 完整缓存模式：页 BGRA 在内存（S.page_bgra），每次只把当前图块（约 129KB）
+-- 写到唯一的 page_<pid>.bgra；overlay-add 只读这个小文件，不再读整页。
+-- 先写 .tmp 再改名（同目录内原子操作）：overlay-add 永远不会读到半写的文件。
+local function write_single_tile(cue, sheet_w)
+    local data = S.page_bgra
+    local dir = S.session and S.session.dir
+    if not data or not dir then return nil end
+    local stride = sheet_w * 4
+    local row = cue.w * 4
+    local rows = cue.h
+    if row <= 0 or rows <= 0 then return nil end
+
+    local out = join(dir, SINGLE_FILE)
+    local key = string.format("%s:%d,%d,%d,%d", cue.page, cue.x, cue.y, cue.w, cue.h)
+    if S.tile_key == key then
+        local info = utils.file_info(out)
+        if info and info.size == row * rows then return out end
+        S.tile_key = nil
+    end
+
+    local base = cue.y * stride + cue.x * 4
+    local parts = {}
+    for r = 0, rows - 1 do
+        local off = base + r * stride
+        parts[r + 1] = data:sub(off + 1, off + row)
+    end
+    local blob = table.concat(parts)
+    if #blob ~= row * rows then return nil end
+
+    local f = io.open(out .. ".tmp", "wb")
+    if not f then return nil end
+    local ok = f:write(blob)
+    f:close()
+    if not ok then
+        os.remove(out .. ".tmp")
+        return nil
+    end
+    if IS_WINDOWS then os.remove(out) end   -- Windows 的 rename 不覆盖已存在文件
+    if not os.rename(out .. ".tmp", out) then
+        os.remove(out .. ".tmp")
+        return nil
+    end
+    S.tile_key = key
+    return out
+end
+
+local function draw_preview(hov, meta, cue, raw, px, py, dw, dh)
     local sheet_w = meta.sheet_width
     local offset = (cue.y * sheet_w + cue.x) * 4
     local sig = table.concat({cue.page, offset, px, py, dw, dh}, ":")
@@ -536,19 +696,29 @@ local function draw_preview(dim, hov, meta, cue, raw, px, py, dw, dh)
             fmt_num(hov.time), cue.page, cue.x, cue.y, offset, dw, dh)
     end
     if sig == S.sig and S.showing then
-        update_label(dim, px, py, dw, dh, hov.time)
         return true
     end
 
+    local tile = nil
+    if type(raw) == "table" then
+        tile = raw.tile
+    elseif raw == true then
+        tile = write_single_tile(cue, sheet_w)
+        if not tile then
+            dbg("图块写入失败")
+            hide_preview()
+            return false
+        end
+    end
     local cmd = {
         _name = "overlay-add",
         id = o.overlay_id,
         x = px, y = py,
-        file = raw,
-        offset = offset,
+        file = tile or raw,
+        offset = tile and 0 or offset,
         fmt = "bgra",
         w = cue.w, h = cue.h,
-        stride = sheet_w * 4,
+        stride = tile and (cue.w * 4) or (sheet_w * 4),
     }
     if S.scale_ok then
         cmd.dw, cmd.dh = dw, dh
@@ -572,11 +742,10 @@ local function draw_preview(dim, hov, meta, cue, raw, px, py, dw, dh)
 
     S.showing = true
     S.sig = sig
-    update_label(dim, px, py, dw, dh, hov.time)
     return true
 end
 
-local function render_preview()
+render_preview = function()
     local hov = S.hover
     if not hov or not o.enabled then return end
     -- 生成中也能预览（只看已写出的页）；失败/未开始时不要留占位
@@ -598,26 +767,44 @@ local function render_preview()
     local cue = resolve_cue(hov)
     if not cue then hide_preview(); return end
 
+    -- 记录“请求页”的变化时间，用于识别快速扫动
+    local now = mp.get_time()
+    if cue.page ~= S.page_key then
+        S.prev_change_at = S.page_change_at
+        S.page_change_at = now
+        S.page_key = cue.page
+    end
+
     local px, py, dw, dh = preview_layout(dim, meta, hov)
-    local raw, why = ensure_page_bgra(session, meta, cue.page)
+    local raw, why = ensure_page_bgra(session, meta, cue)
     if not raw then
         if why == "decoding" then
-            -- 正在解码：保留上一张，避免闪烁（回调里会重新渲染）
-            hide_waiting()
+            -- 正在解码：保留上一张避免闪烁；定时重试防止回调丢失后卡住
+            schedule_retry()
+            return
+        elseif why == "settling" then
+            -- 正在快速扫动进度条：先不起解码（否则会连续启动 ffmpeg），
+            -- 隐藏旧图，等鼠标停在同一页 PAGE_SETTLE 秒后再解码
+            local wait = math.max(0.02,
+                PAGE_SETTLE - (now - (S.page_change_at or 0)))
+            hide_preview()
+            schedule_retry(wait)
             return
         elseif why == "waiting" then
+            -- 目标页还没写出来：立即隐藏上一张（否则会卡在离开已生成区域时的位置），
+            -- 生成中定时重试，页写出来后鼠标不动也能显示
             if S.last_waiting ~= cue.page then
                 S.last_waiting = cue.page
                 dbg("等待生成: %s", cue.page)
             end
-            show_waiting(dim, px, py, dw)
+            hide_preview()
+            if gen.proc then schedule_retry() end
             return
         end
         hide_preview()
         return
     end
-    hide_waiting()
-    draw_preview(dim, hov, meta, cue, raw, px, py, dw, dh)
+    draw_preview(hov, meta, cue, raw, px, py, dw, dh)
 end
 
 -- 悬停 -------------------------------------------------------------------
@@ -737,18 +924,29 @@ end
 
 -- 残留临时页 -------------------------------------------------------------
 --
--- page_<pid>_*.bgra 在正常退出/切文件/鼠标离开时会被删除；但进程被强杀或
--- 其它实例崩溃时会残留。这里只清理「不是本进程、且超过 1 小时没动过」的，
--- 不影响正在播放的其它 mpv 实例。
+-- 生成期是 page_<pid>_*.bgra，完整缓存后是 page_<pid>.bgra；正常退出/切文件/
+-- 鼠标离开都会删。进程被强杀或其它实例崩溃时会残留，这里只清理「不是本进程、
+-- 且超过 1 小时没动过」的，不影响正在播放的其它 mpv 实例。
 
 local STALE_PAGE_AGE = 3600
+
+-- 前置声明：lock 检查定义在下面（需要 LOCK_STALE）
+local cache_dir_busy
+
+local function is_own_page(name)
+    return name == SINGLE_FILE or name == SINGLE_FILE .. ".tmp"
+        or name:sub(1, #PAGE_PREFIX) == PAGE_PREFIX
+end
 
 local function cleanup_stale_pages(dir)
     local names = utils.readdir(dir, "files") or {}
     local now = os.time()
-    local plen = #PAGE_PREFIX
+    -- 目录里还有其它实例在用时，不要动它们的页（即使文件 mtime 很旧）
+    local busy = cache_dir_busy(dir)
     for _, name in ipairs(names) do
-        if name:match("^page_%d+_.+%.bgra$") and name:sub(1, plen) ~= PAGE_PREFIX then
+        local is_page = name:match("^page_%d+_.+%.bgra$") or name:match("^page_%d+%.bgra$")
+            or name:match("^page_%d+_.+%.bgra%.tmp$") or name:match("^page_%d+%.bgra%.tmp$")
+        if is_page and not is_own_page(name) and not busy then
             local info = utils.file_info(join(dir, name))
             if not info or (now - (info.mtime or 0)) > STALE_PAGE_AGE then
                 os.remove(join(dir, name))
@@ -812,6 +1010,32 @@ local function remove_cache_dir(dir)
     }, function() end)
 end
 
+-- 退出时用：同步删除并重试。mpv 退出时会杀掉异步子进程，所以不能用
+-- “延迟独立进程”的方案；这里阻塞最多 ~0.8s，等被 abort 的 ffmpeg 释放句柄。
+local function remove_cache_dir_sync(dir, tries)
+    local d = dir:gsub("/", "\\")
+    local args
+    if IS_WINDOWS then
+        args = {"cmd", "/c", "rmdir", "/s", "/q", d}
+    else
+        args = {"rm", "-rf", dir}
+    end
+    for _ = 1, tries or 8 do
+        if not utils.file_info(dir) then return true end
+        mp.command_native({
+            _name = "subprocess",
+            args = args,
+            playback_only = false,
+            capture_stdout = false,
+            capture_stderr = false,
+        })
+        if not utils.file_info(dir) then return true end
+        local t0 = mp.get_time()
+        while mp.get_time() - t0 < 0.1 do end   -- 等句柄释放
+    end
+    return not utils.file_info(dir)
+end
+
 -- 实例占用标记 -----------------------------------------------------------
 --
 -- 同一视频（同 key）可能被多个 mpv 实例同时使用。keep_cache=no 的实例在退出/
@@ -867,7 +1091,7 @@ local function stop_heartbeat(dir)
 end
 
 -- 目录是否被其它实例占用；顺带清理已过期（对方已退出）的标记
-local function cache_dir_busy(dir)
+cache_dir_busy = function(dir)
     local now = os.time()
     local owners = {}
     for _, name in ipairs(utils.readdir(dir, "files") or {}) do
@@ -886,22 +1110,31 @@ local function cache_dir_busy(dir)
     return #owners > 0, owners
 end
 
--- keep_cache=false：切视频 / 退出时立即删掉本次缓存目录。
+-- 删除缓存目录的时机：
+--   1) keep_cache=false：切视频 / 退出时删；
+--   2) 本次生成没有完成（force=true）：即使 keep_cache=yes 也删，残缺缓存没有复用价值。
 -- 先异步删一次；生成/解码进程刚被 abort 时文件句柄可能还没释放，
 -- 1 秒后再补删一次（若该目录已被重新载入使用则不删）。
 -- 目录被其它实例占用时跳过删除，交给对方退出时自己处理。
-local function purge_session_cache(dir)
-    if o.keep_cache or not dir then return end
+local function purge_session_cache(dir, force, sync)
+    if not dir then return end
+    if o.keep_cache and not force then return end
     stop_heartbeat(dir)   -- 先撤掉自己的心跳，避免自己挡住自己
 
     local busy, owners = cache_dir_busy(dir)
     if busy then
-        dbg("不保留缓存: %s 正被其它实例使用（pid=%s），跳过删除",
+        dbg("不删除缓存: %s 正被其它实例使用（pid=%s），跳过删除",
             dir, table.concat(owners, ","))
         return
     end
 
-    dbg("不保留缓存: 删除 %s", dir)
+    dbg(force and "缓存未完成: 删除 %s" or "不保留缓存: 删除 %s", dir)
+    if sync then
+        -- 退出时：同步删除并重试（mpv 退出会杀掉异步子进程）
+        remove_cache_dir_sync(dir, 8)
+        return
+    end
+
     remove_cache_dir(dir)
     mp.add_timeout(1.0, function()
         if S.session and S.session.dir == dir then return end
@@ -931,6 +1164,7 @@ local function evict_cache(skip_dir)
             total = total + bytes
             entries[#entries + 1] = {
                 dir = dir, bytes = bytes, used = cache_used_at(dir),
+                busy = cache_dir_busy(dir),
             }
         end
     end
@@ -942,7 +1176,12 @@ local function evict_cache(skip_dir)
     local removed, freed = 0, 0
     for _, e in ipairs(entries) do
         if total <= low then break end
-        if e.dir ~= skip_dir then
+        if e.dir == skip_dir then
+            -- 当前播放的目录永远不删
+        elseif e.busy then
+            local _, name = utils.split_path(e.dir)
+            dbg("缓存清理: 跳过正在使用的 %s", name)
+        else
             remove_cache_dir(e.dir)
             local _, name = utils.split_path(e.dir)
             total = total - e.bytes
@@ -975,24 +1214,20 @@ end
 local function resolve_ffmpeg()
     if gen.ffmpeg then return gen.ffmpeg end
 
-    local candidates = ffmpeg_candidates()
-    for _, cand in ipairs(candidates) do
-        local has_sep = cand:find("[/\\]") ~= nil
-        local info = utils.file_info(cand)
-        if not has_sep or (info and info.is_file) then
-            local r = mp.command_native({
-                _name = "subprocess",
-                args = {cand, "-version"},
-                capture_stdout = true,
-                capture_stderr = true,
-                capture_size = 8192,
-                playback_only = false,
-            })
-            if r and r.status == 0 then
+    -- 不再同步执行 ffmpeg -version（实测首次会阻塞 ~0.7s）：
+    -- 带路径的候选只检查文件存在；PATH 候选直接返回，交给实际解码验证。
+    for _, cand in ipairs(ffmpeg_candidates()) do
+        if cand:find("[/\\]") then
+            local info = utils.file_info(cand)
+            if info and info.is_file then
                 dbg("使用 ffmpeg: %s", cand)
                 gen.ffmpeg = cand
                 return cand
             end
+        else
+            dbg("使用 ffmpeg: %s（PATH）", cand)
+            gen.ffmpeg = cand
+            return cand
         end
     end
     return nil
@@ -1018,6 +1253,13 @@ local function page_decode_args(ff, src, dest)
         "-f", "rawvideo", "-pix_fmt", "bgra", "-y", dest}
 end
 
+-- 完整缓存模式：直接解码到 stdout，由 Lua 收进内存（不落页文件）
+local function page_decode_stdout_args(ff, src)
+    return {ff, "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-i", src, "-frames:v", "1",
+        "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"}
+end
+
 local function page_err(fmt, ...)
     -- 生成中读到缺页是正常现象：降级为 dbg，不刷 error
     if S.ready then
@@ -1025,6 +1267,16 @@ local function page_err(fmt, ...)
     else
         dbg(fmt, ...)
     end
+end
+
+-- 同一页的错误只报一次，后续降为 dbg（避免每次鼠标移动都刷日志）
+local function report_page_error(page, fmt, ...)
+    if S.err_pages[page] then
+        dbg(fmt, ...)
+        return
+    end
+    S.err_pages[page] = true
+    page_err(fmt, ...)
 end
 
 -- 页内/页间来回移动时更新使用顺序（只影响淘汰）
@@ -1058,53 +1310,128 @@ local function record_page(session, page, size)
     trim_pages(session, page)
 end
 
--- 后台预解码下一页（写入它自己的页文件，不会与当前页解码冲突）
-local function prefetch_next(session, meta, page)
-    if not o.prefetch_page or page_io.pf_proc then return end
-    local n = tonumber(page:match("^sheet_(%d+)$"))
-    if not n then return end
-    local next_page = string.format("sheet_%03d", n + 1)
-    if page_io.ready[next_page] or page_io.pending == next_page
-        or page_io.pf_page == next_page then
-        return
+-- 完整缓存后的单文件模式 ------------------------------------------------
+--
+-- 页 BGRA 直接解码到内存（不落页文件），悬停时只把当前图块（约 129KB）
+-- 写到唯一的 page_<pid>.bgra；overlay-add 只读这个小文件，不再读整页。
+local function ensure_single_page(session, meta, page)
+    local expect = meta.sheet_width * meta.sheet_height * 4
+    if S.page_bgra_key == page and S.page_bgra and #S.page_bgra == expect then
+        return true
     end
 
-    local src = join(session.dir, next_page .. "." .. PAGE_EXT)
-    if not utils.file_info(src) then return end   -- 生成中可能还没写出来
+    if page_io.pending == page or page_io.proc then
+        return nil, "decoding"
+    end
+
+    local src = join(session.dir, page .. "." .. PAGE_EXT)
+    if not utils.file_info(src) then
+        report_page_error(page, "缺少缓存页: %s", src)
+        return nil, "waiting"
+    end
+
+    if page_io.failed_page == page and mp.get_time() - page_io.failed_at < 2 then
+        return nil, "decoding"
+    end
+
+    -- 快速扫动时先不起解码
+    local now = mp.get_time()
+    local scrubbing = (S.prev_change_at or 0) > 0
+        and (now - S.prev_change_at) < SCRUB_WINDOW
+    if scrubbing and (now - (S.page_change_at or 0)) < PAGE_SETTLE then
+        return nil, "settling"
+    end
 
     local ff = resolve_ffmpeg()
-    if not ff then return end
+    if not ff then
+        error_osd("进度条缩略图: 找不到 ffmpeg")
+        return nil
+    end
 
-    local dest = join(session.dir, page_file(next_page))
-    local expect = meta.sheet_width * meta.sheet_height * 4
-    local token = page_io.pf_token
-    page_io.pf_page = next_page
+    local t0 = mp.get_time()
+    local token = page_io.token
+    page_io.pending = page
     page_io.active = true
-    page_io.pf_proc = mp.command_native_async({
+    S.page_bgra = nil          -- 先释放旧页，降低内存峰值
+    S.page_bgra_key = nil
+    S.tile_key = nil
+    page_io.proc = mp.command_native_async({
         _name = "subprocess",
-        args = page_decode_args(ff, src, dest),
-        capture_stdout = false,
+        args = page_decode_stdout_args(ff, src),
+        capture_stdout = true,
         capture_stderr = true,
-        capture_size = 65536,
+        capture_size = expect + 4096,
         playback_only = false,
     }, function(ok, res)
-        if token ~= page_io.pf_token then return end
-        page_io.pf_proc = nil
-        page_io.pf_page = nil
-        if not ok or not res or res.status ~= 0 then return end
-        local info = utils.file_info(dest)
-        if not info or info.size ~= expect then
-            os.remove(dest)
+        if token ~= page_io.token then return end
+        page_io.proc = nil
+        page_io.pending = nil
+        local data = res and res.stdout
+        if not ok or not res or res.status ~= 0 or not data or #data ~= expect then
+            page_io.failed_page, page_io.failed_at = page, mp.get_time()
+            report_page_error(page, "页解码失败: %s（%s/%d 字节）",
+                tostring(res and res.stderr), data and #data or -1, expect)
+            if S.hover then hide_preview() end
             return
         end
-        record_page(session, next_page, expect)
-        dbg("预解码完成: %s", next_page)
-        -- 鼠标可能已经切到这一页：重新渲染
+        page_io.failed_page = nil
+        S.page_bgra = data
+        S.page_bgra_key = page
+        dbg("页解码(内存): %s.%s（%dx%d，%.0f MB，%.0f ms）",
+            page, PAGE_EXT, meta.sheet_width, meta.sheet_height,
+            expect / 1048576, (mp.get_time() - t0) * 1000)
         if S.hover then render_preview() end
     end)
+    return nil, "decoding"
 end
 
-ensure_page_bgra = function(session, meta, page)
+ensure_page_bgra = function(session, meta, cue)
+    local page = cue.page
+
+    -- 完整缓存：优先用进程内 DLL 解码（返回 {tile=路径}）
+    if S.ready then
+        if dll then
+            local out = join(session.dir, SINGLE_FILE)
+            local key = string.format("%s:%d,%d,%d,%d", page, cue.x, cue.y, cue.w, cue.h)
+            if S.tile_key == key then
+                local info = utils.file_info(out)
+                if info and info.size == cue.w * cue.h * 4 then
+                    return { tile = out }
+                end
+                S.tile_key = nil
+            end
+            local src = join(session.dir, page .. "." .. PAGE_EXT)
+            if not utils.file_info(src) then
+                report_page_error(page, "缺少缓存页: %s", src)
+                return nil, "waiting"
+            end
+            local t0 = mp.get_time()
+            local rc = dll.td_render_tile(src, cue.x, cue.y, cue.w, cue.h, out)
+            if rc == 0 then
+                S.tile_key = key
+                dll_fails = 0
+                dbg("页解码(DLL): %s 图块=%d,%d（%.2f ms）", page, cue.x, cue.y,
+                    (mp.get_time() - t0) * 1000)
+                if S.prefetch_page ~= page then
+                    S.prefetch_page = page
+                    prefetch_neighbors(session, page)
+                end
+                return { tile = out }
+            end
+            dll_fails = dll_fails + 1
+            report_page_error(page, "DLL 解码失败 rc=%d: %s", rc, src)
+            if dll_fails >= 3 and o.decoder ~= "dll" then
+                msg.warn(string.format("thumbdec 连续失败 %d 次，回退 ffmpeg", dll_fails))
+                dll = nil
+                S.tile_key = nil
+            end
+            -- 不走 return：回退到下面的 ffmpeg 路径
+        end
+        local ok, why = ensure_single_page(session, meta, page)
+        if not ok then return nil, why end
+        return true
+    end
+
     -- page 是 VTT 里的页名，例如 "sheet_000"
     local expect = meta.sheet_width * meta.sheet_height * 4
     local out = join(session.dir, page_file(page))
@@ -1118,19 +1445,27 @@ ensure_page_bgra = function(session, meta, page)
         page_io.ready[page] = nil   -- 记录与实际不符，重新解码
     end
 
-    -- 该页正在解码（主解码或预取）：等回调重新渲染，避免并发写文件
-    if page_io.pending == page or page_io.pf_page == page then
+    -- 该页正在解码：等回调重新渲染，避免并发写文件
+    if page_io.pending == page then
         return nil, "decoding"
     end
 
     local src = join(session.dir, page .. "." .. PAGE_EXT)
     if not utils.file_info(src) then
-        if S.ready then page_err("缺少缓存页: %s", src) end
+        report_page_error(page, "缺少缓存页: %s", src)
         return nil, "waiting"
     end
 
     -- 一次只跑一个主解码进程
     if page_io.proc then return nil, "decoding" end
+
+    -- 快速扫动进度条：不要每换一页就起 ffmpeg，等鼠标停在同一页后再解码
+    local now = mp.get_time()
+    local scrubbing = (S.prev_change_at or 0) > 0
+        and (now - S.prev_change_at) < SCRUB_WINDOW
+    if scrubbing and (now - (S.page_change_at or 0)) < PAGE_SETTLE then
+        return nil, "settling"
+    end
 
     -- 失败冷却：快速滑动时不要每次都重起 ffmpeg
     if page_io.failed_page == page and mp.get_time() - page_io.failed_at < 2 then
@@ -1161,15 +1496,18 @@ ensure_page_bgra = function(session, meta, page)
         if not ok or not res or res.status ~= 0 then
             os.remove(out)
             page_io.failed_page, page_io.failed_at = page, mp.get_time()
-            page_err("页解码失败: %s", tostring(res and res.stderr))
+            report_page_error(page, "页解码失败: %s", tostring(res and res.stderr))
+            -- 失败时不要留上一张（否则会卡住直到鼠标离开进度条）
+            if S.hover then hide_preview() end
             return
         end
         local info = utils.file_info(out)
         if not info or info.size ~= expect then
             os.remove(out)
             page_io.failed_page, page_io.failed_at = page, mp.get_time()
-            page_err("页解码尺寸不正确: %s（期望 %d）",
+            report_page_error(page, "页解码尺寸不正确: %s（期望 %d）",
                 tostring(info and info.size), expect)
+            if S.hover then hide_preview() end
             return
         end
 
@@ -1178,7 +1516,6 @@ ensure_page_bgra = function(session, meta, page)
         dbg("页解码: %s.%s -> %s（%dx%d，%.0f ms）",
             page, PAGE_EXT, page_file(page), meta.sheet_width, meta.sheet_height,
             (mp.get_time() - t0) * 1000)
-        prefetch_next(session, meta, page)
         -- 解码期间鼠标可能已换页：重新渲染一次
         if S.hover then render_preview() end
     end)
@@ -1270,6 +1607,9 @@ local function activate(session, meta, cues)
     S.ready = true
     S.last_waiting = nil
     gen.failed_key = nil
+    -- 进入完整缓存：清掉生成期遗留的多页临时文件，改用单文件
+    cancel_page_io()
+    remove_page_files(session.dir)
     start_heartbeat(session.dir)   -- 标记本实例正在使用这个缓存目录
     touch_cache(session.dir)
     cleanup_stale_pages(session.dir)
@@ -1350,6 +1690,7 @@ local function clean_session_dir(dir)
     os.remove(join(dir, "meta.txt"))
     os.remove(join(dir, "thumbs.vtt"))
     os.remove(join(dir, "progress.txt"))
+    os.remove(join(dir, SINGLE_FILE))
     local names = utils.readdir(dir, "files") or {}
     local plen = #PAGE_PREFIX
     for _, name in ipairs(names) do
@@ -1438,6 +1779,8 @@ generate = function(session, force)
         return
     end
 
+    S.gen_started = true   -- 本次会话尝试过生成；未完成时切文件/退出会删目录
+
     local ff = resolve_ffmpeg()
     if not ff then
         msg.error("找不到 ffmpeg，请把 ffmpeg 放到 mpv.exe 同目录，或在 thumbpreview.conf 里设置 ffmpeg=")
@@ -1453,8 +1796,9 @@ generate = function(session, force)
         return
     end
 
+    -- 复用的缓存目录里可能留有上次中断的结果，开新任务前先清干净
     clean_session_dir(session.dir)
-    release_all_pages(session.dir)   -- 旧页已删，解码/预取作废
+    release_all_pages(session.dir)   -- 旧页已删，进行中的解码作废
     start_heartbeat(session.dir)     -- 生成期间也占用这个目录
 
     -- 生成中就能预览：先放一份“参数已知”的 meta（页尺寸/网格），
@@ -1496,6 +1840,13 @@ generate = function(session, force)
 
     local args = {ff, "-hide_banner", "-nostdin", "-nostats",
         "-loglevel", "info", "-progress", prog_file}
+    if o.fast_decode then
+        -- -skip_loop_filter 是解码器选项，必须放在 -i 之前；240px 输出下去块
+        -- 效应基本被缩放平均掉（实测 300s/1080p HEVC 10bit 生成快约 12%）
+        for _, a in ipairs({"-skip_loop_filter", "all", "-sws_flags", "fast_bilinear"}) do
+            args[#args + 1] = a
+        end
+    end
     for _, a in ipairs({"-i", session.path, "-map", "0:V:0", "-vf", vf,
         "-fps_mode", "passthrough", "-f", "image2",
         "-c:v", "mjpeg", "-q:v", tostring(o.jpeg_quality),
@@ -1588,18 +1939,30 @@ local function reset_state(keep_dir)
     end
     hide_preview()
     release_all_pages()   -- 悬停临时页不属于缓存，切文件时删掉
+    if dll then dll.td_clear() end   -- 释放 DLL 内的页缓存
     stop_heartbeat()
     local dir = S.session and S.session.dir
-    if dir and not keep_dir then purge_session_cache(dir) end
+    if dir and not keep_dir then
+        -- keep_cache=false，或本次生成本来就没跑完：都删掉残缺目录
+        purge_session_cache(dir, S.gen_started and not S.ready)
+    end
+    S.gen_started = false
     S.session = nil
     S.meta = nil
     S.cues = nil
     S.ready = false
     S.hover = nil
     S.sig = nil
-    S.label_shown = false
     S.last_cue = nil
     S.last_waiting = nil
+    S.page_key = nil
+    S.page_change_at = 0
+    S.prev_change_at = 0
+    S.tile_key = nil
+    S.prefetch_page = nil
+    S.page_bgra = nil
+    S.page_bgra_key = nil
+    S.err_pages = {}
 end
 
 local function current_media()
@@ -1706,8 +2069,12 @@ mp.register_event("shutdown", function()
     if gen.proc then mp.abort_async_command(gen.proc) end
     hide_preview()
     release_all_pages()   -- 退出时清掉悬停临时页，缓存目录里只留 JPEG 页
+    if dll then dll.td_clear() end
     stop_heartbeat()
-    if S.session then purge_session_cache(S.session.dir) end
+    if S.session then
+        -- keep_cache=false，或本次生成未完成：退出时同步删除（带重试）
+        purge_session_cache(S.session.dir, S.gen_started and not S.ready, true)
+    end
 end)
 
 mp.observe_property("mouse-pos", "native", function(_, mouse)
@@ -1797,7 +2164,8 @@ mp.register_script_message("thumbpreview-hide", function()
 end)
 
 mp.register_script_message("thumbpreview-version", function()
-    local text = string.format("thumbpreview %s（CACHE_VERSION=%d）", VERSION, CACHE_VERSION)
+    local text = string.format("thumbpreview %s（CACHE_VERSION=%d，解码器=%s）",
+        VERSION, CACHE_VERSION, dll and "thumbdec DLL" or "ffmpeg")
     mp.osd_message(text, 2)
     msg.warn(text)
 end)

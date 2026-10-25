@@ -1,0 +1,19 @@
+[package]
+name = "thumbdec"
+version = "0.2.0"
+edition = "2021"
+description = "JPEG page -> BGRA tile decoder for mpv thumbpreview"
+license = "MIT"
+
+[lib]
+name = "thumbdec"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[dependencies]
+zune-jpeg = "0.5.15"
