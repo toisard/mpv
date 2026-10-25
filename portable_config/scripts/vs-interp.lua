@@ -15,9 +15,9 @@ local active = nil
 local saved_interpolation = nil
 local check_timer = nil
 
--- OSD 提示时长（毫秒）：普通提示尽量短，出错信息稍长便于看清
-local OSD_MS = 1000
-local OSD_ERR_MS = 2000
+-- OSD 提示时长（秒）：普通提示尽量短，出错信息稍长便于看清
+local OSD_MS = 3
+local OSD_ERR_MS = 3
 
 local function has_video()
     local vid = mp.get_property("vid")

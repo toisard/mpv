@@ -15,6 +15,9 @@
 
 !portable_config/scripts/*
 
+# 脚本配置（script-opts）
+!portable_config/script-opts/thumbpreview.conf
+
 # 着色器只跟踪说明文档，.glsl 本体不入库
 !portable_config/shaders/README.md
 !portable_config/shaders/*/README.md
