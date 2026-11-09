@@ -60,12 +60,6 @@ if not os_name or os_name ~= "windows" then
     return
 end
 
-mp.add_key_binding("Ctrl+t", "copyTime", copyTime)
-mp.add_key_binding("Ctrl+d", "copyDuration", copyDuration)
-mp.add_key_binding("Ctrl+f", "copyFilename", copyFilename)
-mp.add_key_binding("Ctrl+p", "copyFullPath", copyFullPath)
-mp.add_key_binding("Ctrl+s", "copySubtitle", copySubtitle)
-
 mp.register_script_message("copyTime", copyTime)
 mp.register_script_message("copyDuration", copyDuration)
 mp.register_script_message("copyFilename", copyFilename)

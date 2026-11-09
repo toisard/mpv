@@ -149,6 +149,93 @@ mpv/
    并在生成中每 0.4 秒自动重试（页写出后鼠标不动也会显示），缩略图上方不绘制任何文字；
    无 VTT 时按 `interval` 估算映射，生成完成自动换成精确的 VTT 映射。
 
+**技术流程（实现视角）**
+
+> 面向维护者：完整的生成 / 悬停链路、数据模型与关键取舍；日常配置见下一节。
+
+### 生成链路（每个视频一次，后台）
+
+```mermaid
+graph LR
+    A[载入文件] --> B[prepare_session<br/>计算缓存 key]
+    B --> C{meta.txt 存在?}
+    C -->|是| D[读 VTT/meta<br/>S.ready=true]
+    C -->|否| E[一次 ffmpeg 抽帧]
+    E --> F[select + scale/pad + showinfo + tile<br/>→ MJPEG 页]
+    E --> G[-progress → OSD 百分比]
+    F --> H[showinfo 时间戳 → thumbs.vtt]
+    H --> I[最后写 meta.txt<br/>= 缓存完整]
+    I --> J[LRU 容量清理]
+```
+
+1. `prepare_session()`：只处理本地文件、有时长、有视频轨；
+   `key = v7_<hash64(路径|大小|mtime|interval|tw|th|cols|rows[|q])>`。
+2. 完整缓存（`meta.txt` 存在）→ 读 `thumbs.vtt` + `meta.txt`，不重新生成。
+3. 未命中 → **一次 ffmpeg 完成全部工作**：
+
+   ```text
+   select='isnan(prev_selected_t)+gte(t-prev_selected_t,<interval>)'
+   scale=<tw>:<th>:force_original_aspect_ratio=decrease:force_divisible_by=2
+   pad=<tw>:<th>:(ow-iw)/2:(oh-ih)/2,setsar=1
+   showinfo
+   tile=<cols>x<rows>:padding=0:margin=0
+   format=yuvj422p
+   → -fps_mode passthrough -f image2 -c:v mjpeg -q:v 4 sheet_%03d.jpg
+   ```
+
+   `fast_decode=yes` 时追加 `-skip_loop_filter all -sws_flags fast_bilinear`；
+   `-progress` 写进度文件供 OSD 轮询。
+4. `showinfo` 的真实时间戳写 VTT（不用 `i*interval`，避免累积误差）；
+   页非空校验后**最后**写 `meta.txt`（存在即视为完整）。
+5. 生成结束后按 `cache_limit_mb` / `cache_low_mb` 做一次 LRU 清理。
+
+### 悬停链路（每次鼠标移动）
+
+```mermaid
+graph LR
+    A[OSC draw-preview / hover-sec<br/>或鼠标坐标] --> B[时间 t]
+    B --> C[VTT cue<br/>无 VTT 时按 interval 估算]
+    C --> D{扫动门控<br/>0.35s}
+    D -->|扫动中| E[隐藏 + 定时重试]
+    D -->|稳定| F{解码器}
+    F -->|DLL| G[td_render_tile<br/>JPEG 页 → BGRA 图块]
+    F -->|ffmpeg| H[ffmpeg 解码整页<br/>Lua 切图块]
+    G --> I[.tmp + rename]
+    H --> I
+    I --> J[overlay-add<br/>可选 dw/dh]
+    J --> K[下一帧 VSync 上屏]
+```
+
+1. 时间来源优先级：`user-data/osc/draw-preview`（官方 OSC Preview API，#17518）→
+   `user-data/osc/hover-sec` → 鼠标坐标估算（`fallback`）。
+2. 映射：`idx=floor(t/interval)`、`page=floor(idx/(cols*rows))`、
+   `col=idx%cols`、`row=floor((idx%(cols*rows))/cols)`；生成中无 VTT 时用同一公式估算。
+3. 门控：`SCRUB_WINDOW=0.5s`、`PAGE_SETTLE=0.35s`；未生成区域立即隐藏并每 0.4s 重试。
+4. 解码：默认 `thumbdec.dll`（进程内、同步 <10ms，成功后预热 ±1 页）；
+   失败/缺失回退 ffmpeg（异步子进程）。
+5. 显示：`overlay-add id=<overlay_id>`，图块 `offset=0`、`stride=w*4`；
+   窗口不足时用 `dw/dh` 缩小。
+6. 清理：鼠标离开删 `page_<pid>.bgra`；切文件/退出 `td_clear()` 释放 DLL 页缓存。
+
+### 实测耗时（本机 8 核 / 144Hz）
+
+| 阶段 | 数值 |
+|---|---|
+| 生成 60s / 1080p HEVC 10bit | 2.37s（≈25× 实时，纯解码受限） |
+| 悬停：DLL 冷页 | 6.0–8.3ms |
+| 悬停：DLL 页缓存命中 | 0.9ms |
+| 悬停：预取相邻页命中 | 1.5–2.3ms |
+| 悬停：ffmpeg 回退（跨页） | 75–86ms |
+| 图块原子写盘 | 0.89ms |
+| `overlay-add`（129KB） | 0.14ms |
+| 从视频现抽 1 帧（对照） | 273–459ms |
+
+### 与 mpv 官方能力的关系
+
+mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 接口（PR #17518），
+解码由脚本/子进程完成；官方明确不建议在播放主循环里做第二套解码。
+本实现因此采用“预生成 sprite 页 + 进程内解 JPEG”，不 seek 主播放器、不打断播放。
+
 **依赖**：`ffmpeg.exe`（放在 `mpv.exe` 同目录，或加入 `PATH`；也可在配置里写绝对路径）。
 可选：`portable_config/plugins/thumbdec.dll`（本仓库提供）用于悬停时的进程内解码；
 需要 mpv 使用 LuaJIT 构建（本机 `mpv v0.41.0-1227` 是）。缺失时自动回退 ffmpeg，不影响功能。
@@ -168,7 +255,7 @@ mpv/
 | `margin` | `8` | 预览图与进度条的间距 |
 | `generate_on_load` | `yes` | 载入后后台生成；`no` = 首次悬停时再生成 |
 | `show_status` | `yes` | 生成时用 OSD 显示进度百分比 |
-| `debug` | `no` | 输出调试日志（含各阶段耗时）；本仓库 conf 为 `yes` |
+| `debug` | `no` | 输出调试日志（含各阶段耗时、解码器选择/DLL 路径）；本仓库 conf 为 `yes` |
 | `ffmpeg` | 空 | ffmpeg 路径；留空 = 依次查找 `~~/ffmpeg.exe`、`mpv.exe` 同目录、`PATH` |
 | `cache_dir` | 空 | 留空 = `~~/cache/thumbpreview`（`~~/cache` 不存在时用 `~~/thumbpreview`） |
 | `cache_limit_mb` | `1024` | 缓存总大小上限（MB），达到后按最近访问时间清理；`0` = 不做容量管理 |
@@ -499,68 +586,6 @@ mpv/
 | `e0e2a4f` | `fast_decode` 抽帧加速 + 图块原子写入（`.tmp` + rename）；`VERSION` → 1.11.0 |
 | `5940d61` | 进程内 `thumbdec.dll`（自适应页缓存 + 相邻页预取）+ `cols/rows` 限制 1–20；`VERSION` → 1.13.0 |
 
-### 方案取舍
-
-| 方案 | 说明 | 结论 |
-|---|---|---|
-| A：最近采样点匹配 + 磁盘预算自适应 | 悬停误差 ≤ `interval/2`，代价值在磁盘与 page 数 | **未采用**，实验脚本已删除 |
-| B：sprite 秒出 + 悬停静止后抽精确帧 | 静止后为帧级准确；4K 单次 0.3~2.2s | **已回退**（`b040d81`）：精修完成后鼠标一动会退回 sprite，同一位置会闪两次 |
-| C：流媒体（yt-dlp 解析 + 按时间点 seek） | 直链 MP4 可行；HLS 单帧 5~26s，站点依赖 yt-dlp/证书，成功率低 | **已放弃**：测试脚本、证书、缓存已删除 |
-
-B 回退后只保留 sprite 预览（一次生成、一次显示）。如果后续仍要提高精度，
-优先考虑调小 `interval`（误差与生成耗时/磁盘线性相关）。
-
-已验证：`2.mp4` 精确帧 0.08s 就绪；4K 素材该位置 0.35s；单帧 seek 延迟
-0.27~2.2s（取决于落在关键帧后的距离）。A 的实测（预算 1MB → interval 1→3.924s、
-`t=2.1s` 选 3.924s 图块）仅作为取舍依据保留。
-
-### 待实现方案：跳转后续生成 + 黑页占位（2026-10-25，暂缓）
-
-**动机**：生成中把进度条拖到中段时，ffmpeg 仍在从开头往后顺序抽帧，当前区间要等很久。
-希望像流媒体缓存那样：中止旧任务，从跳转位置（页边界）重新开始生成。
-
-**已实测（本机 mpv 0.41 + ffmpeg）**
-
-- `seek` 事件可用（注册后执行 `seek 5 absolute` 约 1.02s 触发）；
-- `-copyts -ss <页起点> -i ... -start_number N` 可从中间出页，showinfo 是绝对时间戳；
-- 采样相位会偏移：`interval=0.25` 在 30fps 下实际步长 0.2667s，从 0 生成的
-  page 2 起始于 5.333s，而从 5.0s 起抽的 page 2 起始于 5.0s。因为 VTT 记录真实
-  时间戳、页号只是文件名，边界最多重叠/缺口约一个采样步长，按 VTT 映射即可；
-- 重启成本：720p 合成片从 0 生成一页 0.123s，从 30s 生成一页 0.129s
-  （含进程启动 + seek + 解码丢弃）；4K 120fps 预估 0.5~2s/次，取决于 GOP。
-
-**设计草案**
-
-1. `seek` 事件 + 防抖：seek 停止 0.3~0.5s 后再决策；目标页与当前生成页不同、
-   且距上次重启 ≥2s 才重启，避免拖动进度条时反复杀/起 ffmpeg；
-2. 中止旧任务复用现有 `gen.token/proc`，从 `floor(t / 页跨度) * 页跨度` 起跑；
-   页号只作文件名，重启用“下一个未占用页号”，不覆盖已有页，时间映射交给 VTT；
-3. **黑页占位**：`blank_%03d.jpg`（尺寸 = `sheet_width × sheet_height`，JPEG），
-   生成开始就铺满整个时间轴；VTT 先写占位 cue（每个页跨度一条，指向 tile 0,0），
-   这样生成期/空洞期悬停也能显示黑块，而不是什么都不显示；
-   `parse_vtt()` 只取文件名去扩展名，`blank_*.jpg` 无需改解码逻辑；
-   `prefetch_next()` 只认 `sheet_%03d`，会自动跳过黑页；
-4. 真实页写到 `sheet_%03d.jpg`（**新文件，不原地覆盖**），更新 VTT 指向真实页，
-   再删除对应黑页——避免重新引入“`overlay-add` 读到半写/刚删的页”问题（1.9.1 的教训）；
-5. `meta.txt` 增加 `complete=0/1` + 占位清单（`pages.txt` 或 meta 字段），
-   否则 `load_cache()` 会把黑页当作完整缓存，永远不会回补；
-6. 进度改用“已生成页数 / 总页数”，不能再按 `out_time / duration`（跳段后百分比会回跳）；
-7. 生成期直接加载占位 VTT 到 `S.cues`，不再依赖 `floor(t/interval)` 预测映射；
-8. 页数估算 `ceil(ceil(duration/interval) / (cols*rows))`，完成时用真实帧数校正。
-
-**成本**：黑页 2h/4K/`interval=1`/rows=10 ≈ 88 页 × ~3KB ≈ 0.3MB
-（`interval=0.25` ≈ 1MB）；实现约 250~350 行（含增量 VTT 与部分缓存清单）。
-
-**未定项（需确认后再实现）**
-
-- 空洞回补时机：a) 同一会话中当前区间完成后后台回补；b) 下次播放从第一个占位页续生；
-  c) 只靠 `thumbpreview-reload` 手动重建；
-- 黑洞期间悬停：显示纯黑图块，还是不显示；
-- 黑页颜色：`#000000` 还是 `#101010`（后者更容易与视频里的真黑帧区分）；
-- 该方案本质是**断点续生**（黑页 → 后续覆盖），与之前“不做断点恢复”的决定相反，需确认接受。
-
-**状态：暂不实现，方案留档。**
-
 ### 流媒体试验（已放弃）
 
 用独立脚本 `thumbstream.lua` 验证过方案 C，结论是不纳入正式功能，脚本已删除。
@@ -615,7 +640,6 @@ B 回退后只保留 sprite 预览（一次生成、一次显示）。如果后�
 
 ### 关键实测数据
 
-测试素材：`test/星降る海.mkv`（4K 120fps Dolby Vision HEVC，140.8s），`interval=1`。
 
 | 项 | 数值 |
 |---|---|
@@ -627,39 +651,9 @@ B 回退后只保留 sprite 预览（一次生成、一次显示）。如果后�
 | 磁盘占用 | BGRA：每图块 `tw × th × 4`（240×135 ≈ 127 KB）；4K 140s / interval=1 ≈ 20 MB |
 | JPEG 页压缩比 | 极端噪声素材 40 张/页：BGRA 5,184,000 → MJPEG `-q:v 4` (4:2:2) **254,716 字节（≈20×）**；合成素材 30 张/页：**203,724 字节（≈25×）**；真实素材一般在 10–30× |
 | 真实长片实测 | 2h26m（8790s）4K、`interval=1`、`rows=10`：88 页 / 8782 帧 / **59 MB**（旧 BGRA 约 929 MB，≈16×） |
-| 悬停页解码 | 2400×1350 JPEG → BGRA 约 **66–80 ms**（异步，不阻塞脚本线程）；2400×540 同量级；页内换图块 0 ms |
-| 预解码下一页 | 历史数据：1.9.7 起预解码已禁用（避免与生成/扫动抢 CPU），当前版本不再预取 |
+| 悬停页解码 | ffmpeg 回退：2400×1350 JPEG → BGRA 约 **66–80 ms**（异步）；DLL：冷页 **6.0–8.3 ms**、命中 0.9 ms；页内换图块 0 ms |
+| 相邻页预取 | DLL 线程预解码 ±1 页，命中 **1.5–2.3 ms**（`dll_prefetch=yes`） |
 | 渐进预览 | 600s/720p、interval=1、10×10 → 生成 1.99s；t=150s 的页在完成前（t≈2.37s）已能显示，与完成后 VTT 映射一致（sheet_001, offset 6,480,000） |
-
-### 已修复的问题（便于回溯）
-
-| 现象 | 原因 / 处理 |
-|---|---|
-| 缩略图不按 `interval` 出现 | 旧配置 `mode=keyframes` 只解关键帧；改默认按间隔取帧并去掉 `max_thumbs` 自动放大间隔（后续已直接删除 `mode`） |
-| `interval=5` 时“5 秒”实际取到 7.4s | ffmpeg `fps` 滤镜（`round=near`）整体推迟采样；改用 `select` |
-| 缩略图偶尔“显示两次” | 精修完成后 `hover-sec` 跳档会把精确帧退回 sprite；整条精修路径已回退（`b040d81`） |
-| 9:16 与 16:9 缩略图高度不一致 | 尺寸改为固定值（`thumb_size` 英寸，默认 2.5 → 240×135），按 96 DPI 换算、高度 16:9，视频按比例缩放后居中补边 |
-| 竖屏/特殊比例缩略图变形 | 早期用顶层 `dwidth/dheight`，换文件时仍是上一个文件的尺寸；现已不再依赖宽高比 |
-| 生成时弹出 cmd 窗口闪几下 | `os.execute` 会创建控制台；改走 mpv `subprocess`（`CREATE_NO_WINDOW`） |
-| 生成永远完不成 | `loop-file` 重播触发 `start-file` → `reset_state()` 中止生成；改为仅换文件时重置 |
-| 脚本里 `enabled=false` 不生效 | conf 的 `enabled=yes` 会覆盖脚本默认值（`mp.options` 的正常行为）；运行时用 `Alt+t` 切换，不回写 conf |
-| 关掉再开/首次悬停会重建缓存 | `ensure_generated()` 直接调生成；现在先读缓存，确实缺失才生成（`reload` 仍强制重建） |
-| 缩略图上方多出文字 | `show_time` 时间标签与“生成中…”占位都是 ASS 绘制在预览图上方；已删除两者，只显示缩略图本身 |
-| 生成中移到未生成区后缩略图卡住 | `waiting` 分支保留了上一张，直到鼠标离开进度条才清掉；改为立即 `overlay-remove`，并每 0.4s 重试；解码失败也隐藏旧图 |
-| 快速扫过进度条非常卡顿 | 每换一页就起一次 ffmpeg 解码（还会并行预解码），实测 1s 扫 19 页会起 10+9 次；长视频一页只占几像素，180ms 换页节奏下 0.15s 门控仍会逐页解码；改为 0.35s 门控 + 生成期禁预解码，同节奏 6s 只有 2 次解码 |
-| 完成后仍生成多个 bgra | 完成后仍沿用生成期的多页缓存（保留 4 页 + 预解码）；改为完成后单文件 `page_<pid>.bgra`、禁用预解码，快速换页也只有 1 个文件 |
-| 中断生成后留下半成品缓存 | 之前只有 `keep_cache=no` 才删；现在只要本次生成未完成（无 `meta.txt`），切视频/退出一律删除整个缓存目录 |
-| 4K 首次生成像“没反应” | 需要完整解码（旧流程 79s）；加 `-progress` 进度 OSD + 单次 ffmpeg 降至 61s |
-
-### 下一步（可选）
-
-1. 精度：调小 `interval`（代码下限 0.25），误差、生成时间与磁盘同步变化；
-2. 尺寸：让 `dw/dh` 对齐 OSC `draw-preview` 的规则（`max_thumb_size`/25%），
-   可消掉图片底部约 8px 的黑色占位条；
-3. 若要恢复精确帧：改成“悬停静止后一次性显示”，避免“精确 → 粗帧”回退；
-4. 缓存目录可随时整目录删除重建（`portable_config/cache/thumbpreview`），当前格式为 `v7`；
-5. 不想留缓存时用 `keep_cache=no`；需多开同一视频时建议保持 `yes`，避免互相删页；
-6. 临时测试脚本（不入库）用完即删：`tp_*.lua`、`tp_*.log`、`tp_cache/`。
 
 ## 许可
 

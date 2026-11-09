@@ -215,7 +215,7 @@ local function init_dll()
     local ok, ffi = pcall(require, "ffi")
     if not ok then
         if o.decoder == "dll" then
-            msg.warn("thumbdec: 当前 mpv 没有 LuaJIT ffi，无法使用 DLL，改用 ffmpeg")
+            dbg("thumbdec: 当前 mpv 没有 LuaJIT ffi，无法使用 DLL，改用 ffmpeg")
         end
         return
     end
@@ -245,7 +245,7 @@ local function init_dll()
     end
     if not path then
         if o.decoder == "dll" then
-            msg.warn("thumbdec: 找不到 thumbdec.dll，改用 ffmpeg")
+            dbg("thumbdec: 找不到 thumbdec.dll，改用 ffmpeg")
         else
             dbg("thumbdec: 未安装 DLL，使用 ffmpeg")
         end
@@ -266,20 +266,20 @@ local function init_dll()
     ]])
     local loaded, lib = pcall(ffi.load, path)
     if not loaded then
-        msg.warn(string.format("thumbdec: 加载失败: %s", tostring(lib)))
+        dbg("thumbdec: 加载失败: %s", tostring(lib))
         return
     end
     -- API 版本不符（旧 DLL）时放弃，避免调用签名不匹配
     local api_ok, api = pcall(function() return lib.td_api_version() end)
     if not api_ok or api < 2 then
-        msg.warn("thumbdec: DLL 版本过旧（需要 API 2），改用 ffmpeg")
+        dbg("thumbdec: DLL 版本过旧（需要 API 2），改用 ffmpeg")
         return
     end
     dll = lib
     pcall(function() lib.td_set_limits(o.dll_cache_mb, o.dll_cache_pages) end)
     local ver = "thumbdec"
     pcall(function() ver = ffi.string(lib.td_version()) end)
-    msg.warn(string.format("解码器: %s（%s）", ver, path))
+    dbg("解码器: %s（%s）", ver, path)
 end
 
 init_dll()
@@ -1421,7 +1421,7 @@ ensure_page_bgra = function(session, meta, cue)
             dll_fails = dll_fails + 1
             report_page_error(page, "DLL 解码失败 rc=%d: %s", rc, src)
             if dll_fails >= 3 and o.decoder ~= "dll" then
-                msg.warn(string.format("thumbdec 连续失败 %d 次，回退 ffmpeg", dll_fails))
+                dbg("thumbdec 连续失败 %d 次，回退 ffmpeg", dll_fails)
                 dll = nil
                 S.tile_key = nil
             end
