@@ -83,7 +83,7 @@ mpv/
 
 ### VapourSynth 插帧
 
-由 `portable_config/scripts/vs-interp.lua` 驱动，补齐到 60 fps：
+由 `portable_config/scripts/vs-interp.lua` 驱动：前四个预设补齐到 60 fps，RIFE 为 2× 补帧。
 
 | 预设 | 脚本 | 适用 |
 |---|---|---|
@@ -91,6 +91,11 @@ mpv/
 | MVTools MQ | `vs/60fps-mvtools-mq.vpy` | 1080p / 1440p，默认推荐 |
 | MVTools HQ | `vs/60fps-mvtools-hq.vpy` | 画质优先 |
 | SVPFlow MQ | `vs/60fps-svpflow-mq.vpy` | 需要更强运动补偿 |
+| RIFE v4.6 | `vs/60fps-rife-2x.vpy` | 神经网络 2× 补帧，Vulkan（A/N 卡通吃），默认关闭 |
+
+快捷键：`Alt+1/2/3/4` 对应前四个预设，`Alt+5` 是 RIFE，`Alt+0` 关闭，`Alt+i` 查状态。
+RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/rife-v4.6/` 下的模型
+（均不入库，来源见文档）；缺文件时脚本会拒绝启用并提示。HDR 片源会被拒绝（未做色调映射），请用 MVTools。
 
 运行时安装与调参见 [`doc/vapoursynth.md`](doc/vapoursynth.md)。
 
@@ -125,7 +130,7 @@ mpv/
 > 没有 DLL 时回退 ffmpeg（~75–85ms）。
 > 生成未完成时也能看已写出的页。
 
-**版本**：`1.13.0`（脚本内 `VERSION` 是唯一来源，启动时与 `CACHE_VERSION` 一起写入日志；
+**版本**：`1.16.0`（脚本内 `VERSION` 是唯一来源，启动时与 `CACHE_VERSION` 一起写入日志；
 也可用 `script-message thumbpreview-version` 查询）。
 
 **工作方式**
@@ -247,7 +252,9 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 是否启用；运行时可用 `Alt+t` / `thumbpreview-toggle` 切换 |
+| `enabled` | `true` | 是否启用（总开关，含生成）；运行时可用 `Alt+t` / `thumbpreview-toggle` 切换 |
+| `hover_preview` | `true` | 悬停时是否显示图块；`false` = 不显示但仍照常生成/复用缓存，`thumbpreview-preview` 手动预览仍可用；运行时 `Alt+y` / `thumbpreview-hover` |
+| `preview_while_generating` | `true` | 生成中是否预览已写出的页；`false` = 等整部生成完才显示；运行时 `Alt+g` / `thumbpreview-generating` |
 | `interval` | `1` | 抽帧间隔（秒），只写数字；代码下限 `0.25` |
 | `thumb_size` | `2.5` | 单张缩略图宽度（英寸），按 96 DPI 换算像素；高度固定 16:9（2.5 → 240×135） |
 | `cols` / `rows` | `10` / `10` | 每页网格；范围 **1–20**（超出夹到边界并告警），一页最多 `cols×rows` 张 |
@@ -263,6 +270,8 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
 | `keep_cache` | `yes` | 是否保留缓存；`no` = 切换视频或退出 mpv 时立即删除本次缓存目录（被其它实例占用时跳过）。生成未完成的残缺缓存**无论该值如何**都会在切视频/退出时删除 |
 | `jpeg_quality` | `4` | 缓存页 JPEG 质量（2–31，越小画质越好/文件越大）；非 4 会生成新的缓存 key |
 | `fast_decode` | `yes` | 抽帧加速：`-skip_loop_filter all -sws_flags fast_bilinear`；240px 下几乎不可见（实测预览区 PSNR ≈ 36.7 dB），`no` = 画质优先 |
+| `hdr_tonemap` | `auto` | HDR（PQ/HLG）缩略图的色调映射：`auto`（先 libplacebo，失败回退 zscale）/ `zscale`（纯 CPU，饱和色略艳）/ `placebo`（强制 GPU，无 Vulkan 会失败）/ `off`（不做，发灰） |
+| `gen_priority` | `belownormal` | 生成进程优先级（仅 Windows）：`normal` / `belownormal` / `low`；越低越不抢主画面，实测 `belownormal` 生成慢约 10–15% |
 | `decoder` | `auto` | 悬停时的 JPEG 页解码器：`auto`（有 DLL 就用）/ `dll`（强制，失败仍回退）/ `ffmpeg`（旧路径） |
 | `dll_cache_mb` | `64` | DLL 页缓存**预算**（MB）；实际上限自适应：`max(单页, min(预算, 单页×pages))` |
 | `dll_cache_pages` | `4` | 自适应上限考虑的最大页数；10×10 页 → 4 页≈37MB，20×20 页 → 1 页 |
@@ -277,7 +286,9 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
 | 消息 | 作用 |
 |---|---|
 | `script-message thumbpreview-reload` | 删除当前缓存并重新生成 |
-| `script-message thumbpreview-toggle` | 开 / 关预览 |
+| `script-message thumbpreview-toggle` | 开 / 关预览（总开关，含生成） |
+| `script-message thumbpreview-hover toggle` | 只开 / 关悬停显示（`yes` / `no` / `toggle`；生成与缓存不受影响） |
+| `script-message thumbpreview-generating toggle` | 开口 / 关「生成中预览」（`no` = 生成完才显示） |
 | `script-message thumbpreview-interval 2` | 临时改间隔并重新生成，无需重启 |
 | `script-message thumbpreview-preview 75.5` | 在指定秒数处显示一次预览 |
 | `script-message thumbpreview-hide` | 隐藏预览 |
@@ -472,15 +483,27 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
   过期才会被清理。
 - 大网格（如 20×20）会把整页 BGRA 读进内存（约 52 MB），启动时会 `warn`；
   建议保持 `cols×rows` 使单页 BGRA ≤ 32 MB。
+- RIFE 补帧（`Alt+5`）：不支持 HDR（PQ / HLG / BT.2020 会被拒绝），模型路径不能含中文
+  （ncnn 用 ANSI `fopen`）；4K 源不建议开。详见 [`doc/vapoursynth.md`](doc/vapoursynth.md)。
+- HDR（PQ / HLG）的缩略图默认做色调映射（`hdr_tonemap=auto`）：libplacebo 与播放器同库、最接近画面，
+  失败回退 zscale（无 gamut mapping，饱和色略偏艳）；Dolby Vision 的 RPU 动态元数据不解析，按基层调色。
+  HDR 缓存 key 带 `|hdr=tm1:<曲线>`，与以前的无映射缓存不共用。
 
 ## 开发进度
 
 > 临时记录，用于跨会话 / 上下文压缩后恢复进度。事项完成后可精简本节。
-> 最后更新：2026-10-25
+> 最后更新：2026-11-10
 
 ### 当前状态
 
-- `thumbpreview.lua` **1.13.0**（脚本内 `VERSION`），缓存格式 `CACHE_VERSION=7`；
+- `thumbpreview.lua` **1.16.0**（脚本内 `VERSION`），缓存格式 `CACHE_VERSION=7`；
+- 1.16.0：HDR 缩略图色调映射（`hdr_tonemap`，libplacebo → zscale 回退）+ 生成优先级 `gen_priority`
+  （Windows：`cmd /c start /b /belownormal /wait`）；实测 20s HLG 片段：zscale 0.32s、
+  libplacebo 1.54s（含 Vulkan 初始化）、关闭时 0.28s；饱和度 SATAVG：关闭 24.7 / placebo 39.7 / zscale 52.1；
+- 1.14.0：新增 `hover_preview` 开关（`Alt+y` / `thumbpreview-hover [yes|no|toggle]`），
+  只关闭“悬停时显示图块”，生成/缓存/手动预览（`thumbpreview-preview`）不受影响；
+- 1.15.0：新增 `preview_while_generating` 开关（`Alt+g` / `thumbpreview-generating`），
+  `no` = 生成期间不显示已完成的页，等整部完成后再出现；
 - 缓存页改为 **MJPEG**（`sheet_%03d.jpg`，`-q:v 4`，4:2:2）：同素材下为 BGRA 的 1/10~1/30；
   已验证：10×3 网格（30 张/页）单页 204 KB（BGRA 同等内容 5.18 MB）；页尺寸与 meta/VTT 一致
   （240×135、10×4 → 2400×540；rows=3 → 2400×405）；二次启动命中缓存不重生；
@@ -542,10 +565,23 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
 - 预览只有一级：按 `interval` 从 sprite 页取图块，误差 ≤ `interval`；
 - 默认开关开启（脚本 `enabled=true`，conf 也显式写 `enabled=yes`）；运行时可用 `Alt+t` 切换；
 - 调试日志：脚本默认 `debug=false`，但 conf 当前写 `debug=yes`（便于手动测试，测完可改回 `no`）；
+  解码器相关日志（ffi 缺失 / DLL 找不到 / 加载失败 / API 过旧 / 连续失败回退 / 加载成功）
+  已全部改为 `dbg()`，统一受 `debug` 控制（`87882df`，仅本地提交未推送）；
 - 缩略图宽度用 `thumb_size`（英寸）填写：`2.5` → 240×135，`3.0` → 288×162（96 DPI、16:9）；
 - 不处理网络流：`current_media()` 继续跳过 `://` 地址（流媒体试验已放弃，见下）；
 - `mode=keyframes` 与精确帧（`refine*`）两套旧路径均已删除，conf 无遗留选项；
-- `main` 与 `origin/main` 同步。
+- **RIFE v4.6（Vulkan / ncnn）补帧接入**（`Alt+5`，默认关闭）：
+  - `vs-interp.lua` 新增 `rife` 预设 + 依赖检查 + HDR 拒绝；`input.conf` 新增 `Alt+5`；
+  - vpy 为 `vs/60fps-rife-2x.vpy`（2×：24→48 / 25→50 / 30→60），插件与模型放
+    `vs/plugins/`、`vs/models/rife-v4.6/`（均不入库）；
+  - 实测 RX 9070 XT：1080p 单次推理 29–34ms，mpv 内 30 输出帧约 0.6s（≈20ms/源帧），
+    720p ≈14ms、1440p ≈57–74ms；`gpu_id` 默认 0（独显），自动模式可能选到核显（慢 4 倍）；
+  - 三条路径已验证：SDR 正常启用、HLG 被拒绝、运行文件缺失时拒绝并提示；
+  - 未能从 vpy 读 `_Transfer/_Primaries`（mpv 的 `vf vapoursynth` 不传这些 props），
+    所以 HDR 判断放在 Lua 侧；
+  - 模型路径含中文会 `RIFE: failed to load model`（ncnn ANSI `fopen`），当前路径为 ASCII；
+  - TensorRT（`nvidia_hq`）后端未接入（需要 RTX 40/50）。
+- `main` 有未推送的本地提交（解码器日志 `87882df`、RIFE 接入）。
 
 ### 已提交并推送
 
@@ -637,6 +673,72 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
    换页 ~70 ms，页内 0 ms（1.8.0 起带 pid、离开即删除、生成中可预览）；
 3. 若仍要做“原生”（尚未开展）：Rust cplugin（`mpv-client-cross` + `ez-ffmpeg`/`rusty_ffmpeg`），
    RAM LRU + 129 KB 临时 tile；真零磁盘只能上外部覆盖窗口。
+
+### HDR 素材与抽帧速度测试（2026-11-09）
+
+**HDR 缩略图（1.16.0 已实现）**
+
+测试素材 `星降る海.mkv`：3840×2160 / 120fps / HEVC Main10 / **HLG**（arib-std-b67）/ BT.2020 /
+Dolby Vision P8.4。当前滤镜链只有 `select + scale/pad`，swscale 只转矩阵、不转传输函数，
+所以 HDR 缩略图会发灰偏淡：
+
+| 取样帧（缩到 480×270） | YAVG | SATAVG |
+|---|---|---|
+| 当前流程（无色彩管理） | 140.6 | **25.8** |
+| `zscale` + `tonemap=hable` | 118.7 | 55.2（过饱和，无 gamut mapping） |
+| `libplacebo` `bt.2446a` | 108.0 | 35.4 |
+| `libplacebo` `bt.2390` + `contrast_recovery=0.4` | 130.1 | 43.5 |
+
+两条可用链路（本机 `ffmpeg.exe` 编译带 `--enable-libzimg --enable-libplacebo`）：
+
+```text
+# CPU：纯软件，无额外设备依赖
+zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,
+tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv
+
+# GPU：画面与播放器一致（mpv.conf 的 tone-mapping=bt.2390 / hdr-contrast-recovery=0.4）
+-init_hw_device vulkan=vk -filter_hw_device vk
+libplacebo=tonemapping=bt.2390:contrast_recovery=0.4:
+colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv
+```
+
+- 开销可忽略：`select` 在 tonemap 之前，只有被抽中的帧参与映射。
+  实测 20s 段（4K120，解 2400 帧 / 抽 5 帧）：无映射 6.19s、zscale 5.97s、libplacebo 6.32s；
+  40s 段：zscale 12.72s、libplacebo 12.86s；差异在噪声范围内（≈1%）；
+  Vulkan 初始化一次性 +0.1~0.3s；`libplacebo` 不影响 `showinfo` 时间戳（仍为 0/5/10/15），
+  VTT 精确帧逻辑不受影响；
+- 实现要点（1.16.0）：只在 `video-params/gamma` 为 `pq` / `hlg` 时判定 HDR（BT.2020 原色的 SDR 不重映射）；
+  曲线跟随播放器的 `tone-mapping` / `hdr-contrast-recovery`（zscale 不支持的曲线映射到 `hable`）；
+  `auto` 下 libplacebo 失败在同一会话内回退 zscale 重试一次；缓存 key 追加 `|hdr=tm1:<tone-mapping>`；
+  ffmpeg 不解析 DV RPU，DV 片按基层调色；
+- 本机显示器是 HDR（`target-colorspace-hint=auto`、mode=source），播放器**直通 HDR**，
+  而缩略图走的是 SDR 参考亮度（~100 nit），实现后可能比画面暗；
+  到时可用 zscale 链的 `npl`（标称峰值）或 libplacebo 的目标峰值参数把亮度抬到 200~300 nit 折中。
+
+**mpv 逐帧抽帧速度（对照，不采用）**
+
+被测命令为 thumbfast 式单帧抽取（`--of=image2 --ovc=rawvideo --vf=...format=bgra`）：
+
+| 单帧（t=60s） | 4K120 HLG | 1080p24 SDR |
+|---|---|---|
+| mpv（`--hwdec=auto`） | **0.39s** | 0.37s |
+| mpv（`--hwdec=no`） | 0.28s | — |
+| ffmpeg 软件解码 | 1.72s | 0.25s |
+| ffmpeg `-hwaccel d3d11va` | 2.14s | — |
+
+完整一套 29 帧：
+
+| 场景 | mpv 逐帧 | ffmpeg 一次性 |
+|---|---|---|
+| 4K120 HLG，interval=5（采样点正好踩 5s 关键帧） | **9.4s** | 36.4s |
+| 4K120 HLG，interval=3（与关键帧错开） | 19.2s | 20.9s（84s 段） |
+| 1080p24 SDR，interval=5 | 10.1s | **5.0s** |
+
+结论：ffmpeg 一次性成本与**时长**相关（要解全片），mpv 逐帧与**抽帧数 × 采样点离关键帧的距离**相关。
+普通 24~30fps 动画 ffmpeg 快约 2 倍；mpv 只在高帧率 + 稀疏采样 + 采样点正好命中关键帧时占优，不稳定。
+另有两条命令的坑：`--pause` 下 mpv 写完帧不退出（须轮询文件再 kill，`--frames=1` 会自动退出且速度相同）；
+`--o=` 输出不经过 VO、**不做 HDR 色调映射**（实测 SATAVG 12.5，与 ffmpeg 现状一致）。
+**因此生成链路保持「一次 ffmpeg 调用」不变。**
 
 ### 关键实测数据
 

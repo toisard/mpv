@@ -3,13 +3,45 @@
 
 local mp = require "mp"
 local msg = require "mp.msg"
+local utils = require "mp.utils"
 
 local PRESETS = {
     lq = { file = "~~/vs/60fps-mvtools-lq.vpy", label = "MVTools LQ", opts = "buffered-frames=8" },
     mq = { file = "~~/vs/60fps-mvtools-mq.vpy", label = "MVTools MQ", opts = "buffered-frames=8" },
     hq = { file = "~~/vs/60fps-mvtools-hq.vpy", label = "MVTools HQ", opts = "buffered-frames=8" },
     svp = { file = "~~/vs/60fps-svpflow-mq.vpy", label = "SVPFlow MQ", opts = "buffered-frames=8" },
+    -- 默认关闭：仅按 Alt+5 时启用。插件/模型缺失或无法初始化时 vpy 会退回原片；
+    -- 找不到运行文件时脚本直接拒绝启用并给出提示（避免静默无效果）。
+    rife = {
+        file = "~~/vs/60fps-rife-2x.vpy",
+        label = "RIFE v4.6 Vulkan",
+        opts = "buffered-frames=8",
+        fps_label = "2×",
+        no_hdr = true,   -- 未做色调映射，HDR 片源直接拒绝（改用 MVTools）
+        requires = {
+            "vs/plugins/librife.dll",
+            "vs/plugins/MiscFilters.dll",
+            "vs/models/rife-v4.6/flownet.param",
+            "vs/models/rife-v4.6/flownet.bin",
+        },
+    },
 }
+
+local function file_exists(path)
+    local info = utils.file_info(path)
+    return info ~= nil and info.is_file
+end
+
+-- 预设依赖的运行文件是否齐全；返回缺失的第一个（已展开的）路径
+local function missing_dependency(preset)
+    for _, rel in ipairs(preset.requires or {}) do
+        local path = mp.command_native({ "expand-path", "~~/" .. rel })
+        if not path or not file_exists(path) then
+            return rel
+        end
+    end
+    return nil
+end
 
 local active = nil
 local saved_interpolation = nil
@@ -73,6 +105,14 @@ local function schedule_check()
     end)
 end
 
+-- mpv 的 vf vapoursynth 不会把 _Transfer/_Primaries 传给 vpy（frame props 为空），
+-- 所以 HDR 判断只能放在这里
+local function is_hdr()
+    local gamma = (mp.get_property("video-params/gamma") or ""):lower()
+    local prim = (mp.get_property("video-params/primaries") or ""):lower()
+    return gamma == "pq" or gamma == "hlg" or prim == "bt.2020"
+end
+
 local function apply(key)
     local preset = PRESETS[key]
     if not preset then
@@ -81,6 +121,19 @@ local function apply(key)
 
     if not has_video() then
         mp.osd_message("当前文件没有视频轨，无法开启 VS 插帧", OSD_MS)
+        return
+    end
+
+    local missing = missing_dependency(preset)
+    if missing then
+        msg.error("缺少运行文件：" .. missing)
+        mp.osd_message("VS 插帧缺少运行文件：\n" .. missing .. "\n详见 doc/vapoursynth.md", 4)
+        return
+    end
+
+    if preset.no_hdr and is_hdr() then
+        msg.info("HDR 片源，" .. preset.label .. " 不做补帧（未做色调映射）")
+        mp.osd_message("RIFE 暂不支持 HDR 片源，请改用 MVTools LQ/MQ", 4)
         return
     end
 
@@ -104,7 +157,7 @@ local function apply(key)
 
     msg.info("启用 VS 插帧：" .. preset.label)
     mp.osd_message(
-        string.format("VS 插帧：%s → %d fps", preset.label, 60),
+        string.format("VS 插帧：%s → %s", preset.label, preset.fps_label or "60 fps"),
         OSD_MS
     )
     schedule_check()
@@ -134,6 +187,10 @@ end)
 
 mp.register_script_message("svp", function()
     apply("svp")
+end)
+
+mp.register_script_message("rife", function()
+    apply("rife")
 end)
 
 mp.register_script_message("off", function()

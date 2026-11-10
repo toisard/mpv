@@ -2,7 +2,7 @@
 --
 -- 在进度条上悬停时显示视频缩略图预览。
 --
--- 版本: 1.13.0（脚本内 VERSION；启动时与 CACHE_VERSION 一起写入日志，
+-- 版本: 1.16.0（脚本内 VERSION；启动时与 CACHE_VERSION 一起写入日志，
 --        可用 script-message thumbpreview-version 查询）
 --
 -- 工作流程:
@@ -23,10 +23,14 @@
 --      缩略图上方不再绘制任何文字（不再有时间标签/“生成中…”占位）。
 --   4. 监听 mouse-pos / OSC 悬停信息，把鼠标位置换算成时间点；
 --      抽帧期间 ffmpeg -progress 写进度文件，脚本轮询后显示 OSD 百分比。
+--   5. HDR（PQ/HLG）片源先把抽中的帧映射到 BT.709（libplacebo，失败自动回退 zscale），
+--      缓存 key 追加 |hdr=tm1:<曲线>；生成进程默认以 belownormal 优先级运行（仅 Windows）。
 --
 -- script-message:
 --   thumbpreview-reload            清空当前文件缓存并重新生成
---   thumbpreview-toggle            开/关预览
+--   thumbpreview-toggle            开/关预览（总开关，含生成）
+--   thumbpreview-hover [yes|no|toggle]  只开关“悬停时显示图块”（生成与缓存不受影响）
+--   thumbpreview-generating [yes|no|toggle]  开关“生成中预览”（只看已完成页）
 --   thumbpreview-interval <秒>     临时改抽帧间隔（无需重启）
 --   thumbpreview-preview <秒>      在指定秒数处显示一次预览
 --   thumbpreview-hide              隐藏预览
@@ -38,10 +42,12 @@ local msg = require "mp.msg"
 local utils = require "mp.utils"
 local opt = require "mp.options"
 
-local VERSION = "1.13.0"       -- 插件版本（改动行为时递增）
+local VERSION = "1.16.0"       -- 插件版本（改动行为时递增）
 
 local o = {
     enabled = true,            -- 是否启用
+    hover_preview = true,      -- 悬停时是否显示图块；false = 不显示了但仍照常生成/复用缓存
+    preview_while_generating = true, -- 生成中是否预览已写出的页；false = 等到全部生成完才显示
     interval = 1,              -- 缩略图间隔（秒）
     thumb_size = 2.5,          -- 缩略图宽度（英寸）；按 96 DPI 换算像素，高度按 16:9 自动计算
     cols = 10,                 -- 每张大图一行放几张
@@ -55,6 +61,8 @@ local o = {
     keep_cache = true,         -- 是否保留缓存；false = 切视频/退出时立即删除本次缓存目录
     jpeg_quality = 4,          -- 缓存页 JPEG 质量（2~31；越小画质越好、文件越大）
     fast_decode = true,        -- 抽帧加速：跳过环路滤波 + 快速缩放（缩略图尺寸下几乎无差）
+    hdr_tonemap = "auto",      -- HDR 色调映射：auto（先用 libplacebo，失败自动回退 zscale）/ off / placebo / zscale
+    gen_priority = "belownormal", -- 生成进程优先级（仅 Windows）：normal / belownormal / low
     decoder = "auto",          -- JPEG 页解码器：auto = 有 thumbdec.dll 就用；dll / ffmpeg
     dll_cache_mb = 64,         -- thumbdec.dll 页缓存预算（MB）；实际上限按页大小自适应
     dll_cache_pages = 4,       -- 自适应上限：最多为单页大小的几倍（受 budget 限制）
@@ -748,8 +756,8 @@ end
 render_preview = function()
     local hov = S.hover
     if not hov or not o.enabled then return end
-    -- 生成中也能预览（只看已写出的页）；失败/未开始时不要留占位
-    if not (S.ready or gen.proc) then
+    -- 生成中也能预览（只看已写出的页）；关闭 preview_while_generating 时等生成完成
+    if not (S.ready or (gen.proc and o.preview_while_generating)) then
         hide_preview()
         return
     end
@@ -839,7 +847,7 @@ local function fallback_hover()
 end
 
 local function update_hover()
-    if not o.enabled then
+    if not o.enabled or not o.hover_preview then
         S.hover = nil
         leave_preview()
         return
@@ -886,8 +894,8 @@ local function update_hover()
 
     if not S.ready then ensure_generated() end
 
-    -- 生成中（gen.proc 非空）也渲染：只看已经写出的页
-    if S.ready or gen.proc then
+    -- 生成中（gen.proc 非空）也渲染：只看已经写出的页；可关闭该行为
+    if S.ready or (gen.proc and o.preview_while_generating) then
         render_preview()
     else
         hide_preview()
@@ -993,7 +1001,20 @@ local function dir_bytes(dir)
     return total
 end
 
+-- 防呆：只允许删除 <root>/v<数字>_xxx 形式的缓存目录，且不能是缓存根本身
+local function removable_cache_dir(dir)
+    if not dir or dir == "" then return false end
+    if dir == cache_root() then return false end
+    local trimmed = dir:gsub("[\\/]+$", "")
+    local _, name = utils.split_path(trimmed)
+    return name ~= nil and name ~= "" and is_cache_dir(name)
+end
+
 local function remove_cache_dir(dir)
+    if not removable_cache_dir(dir) then
+        msg.warn("拒绝删除非缓存目录: " .. tostring(dir))
+        return
+    end
     local args
     if IS_WINDOWS then
         args = {"cmd", "/c", "rmdir", "/s", "/q", (dir:gsub("/", "\\"))}
@@ -1013,6 +1034,10 @@ end
 -- 退出时用：同步删除并重试。mpv 退出时会杀掉异步子进程，所以不能用
 -- “延迟独立进程”的方案；这里阻塞最多 ~0.8s，等被 abort 的 ffmpeg 释放句柄。
 local function remove_cache_dir_sync(dir, tries)
+    if not removable_cache_dir(dir) then
+        msg.warn("拒绝删除非缓存目录: " .. tostring(dir))
+        return false
+    end
     local d = dir:gsub("/", "\\")
     local args
     if IS_WINDOWS then
@@ -1231,6 +1256,81 @@ local function resolve_ffmpeg()
         end
     end
     return nil
+end
+
+-- HDR 色调映射与生成优先级 ------------------------------------------------
+--
+-- HDR 片源（PQ / HLG）的编码值是 HDR 码值，直接给 swscale 会得到发灰偏淡的缩略图。
+-- 两条可用链（只作用于被 select 抽中的帧，长片上额外开销 ≈1%）：
+--   libplacebo：与播放器同一套库，颜色最接近；需要 Vulkan（初始化约 1s，短片上不可忽略）
+--   zscale    ：纯 CPU，无设备依赖；无 gamut mapping，饱和色略偏艳
+-- 两者都输出 BT.709 限幅，再交给 scale/pad 与 JPEG 编码。
+
+local TM_PLACEBO = {
+    ["bt.2390"] = "bt.2390", ["bt.2446a"] = "bt.2446a",
+    ["st2094-40"] = "st2094-40", ["st2094-10"] = "st2094-10",
+    spline = "spline", reinhard = "reinhard", mobius = "mobius",
+    hable = "hable", gamma = "gamma", linear = "linear", clip = "clip",
+}
+-- zscale 的 tonemap 滤镜只支持这几种曲线
+local TM_ZSCALE = {
+    reinhard = "reinhard", mobius = "mobius", hable = "hable",
+    clip = "clip", linear = "linear", gamma = "gamma",
+}
+
+-- 只在 gamma 为 pq/hlg 时视为 HDR。BT.2020 原色的 SDR 片源不应重新映射。
+local function detect_hdr()
+    local gamma = tostring(mp.get_property("video-params/gamma") or ""):lower()
+    return gamma == "pq" or gamma == "hlg"
+end
+
+-- 当前播放器的色调映射曲线（参与 HDR 缓存 key，换曲线会重新生成）
+local function tone_mapping_name()
+    return tostring(mp.get_property("tone-mapping") or ""):lower()
+end
+
+local hdr_placebo_failed = false   -- 本次运行里 libplacebo 失败过，auto 直接用 zscale
+
+local function hdr_backend()
+    local mode = tostring(o.hdr_tonemap or "auto"):lower()
+    if mode == "off" then return nil end
+    if mode == "placebo" then return "placebo" end
+    if mode == "zscale" then return "zscale" end
+    if hdr_placebo_failed then return "zscale" end
+    return "placebo"   -- auto：先试 GPU 链，失败同一会话内退到 zscale
+end
+
+-- 曲线跟随播放器设置（tone-mapping / hdr-contrast-recovery），保持预览与画面一致
+local function hdr_filter_chain(session)
+    if not session.hdr or not session.hdr_backend then return "" end
+    local algo = tone_mapping_name()
+    if session.hdr_backend == "placebo" then
+        local name = TM_PLACEBO[algo] or "bt.2390"
+        local cr = tonumber(mp.get_property_number("hdr-contrast-recovery") or 0) or 0
+        cr = clamp(cr, 0, 3)
+        return string.format(
+            "libplacebo=tonemapping=%s:contrast_recovery=%s:colorspace=bt709:" ..
+            "color_primaries=bt709:color_trc=bt709:range=tv,", name, fmt_num(cr))
+    end
+    local name = TM_ZSCALE[algo] or "hable"
+    return string.format(
+        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709," ..
+        "tonemap=tonemap=%s:desat=0,zscale=t=bt709:m=bt709:r=tv,", name)
+end
+
+-- 生成时降低 ffmpeg 优先级（仅 Windows）。
+-- cmd 会重新解析命令行，所以参数里出现 shell 特殊字符时不用包装，直接落回普通启动。
+local function wrap_priority(args)
+    if not IS_WINDOWS then return args end
+    local level = tostring(o.gen_priority or ""):lower()
+    if level ~= "low" and level ~= "belownormal" then return args end
+    for _, a in ipairs(args) do
+        -- cmd 会重新解析命令行：含这些字符时放弃包装（%03d 这种单个 % 不受影响）
+        if a:find("[&|<>^\"]") then return args end
+    end
+    local out = {"cmd", "/c", "start", "", "/b", "/" .. level, "/wait"}
+    for _, a in ipairs(args) do out[#out + 1] = a end
+    return out
 end
 
 -- JPEG 页 → BGRA 临时页 ---------------------------------------------------
@@ -1833,13 +1933,23 @@ generate = function(session, force)
     -- tile 之后才转 yuvj422p：4:2:2 只约束宽度为偶数，允许单张高度为奇数
     -- （240×135 可以直接保留）；换成 4:2:0 会把奇数高度静默裁掉，
     -- 导致页尺寸与 meta/VTT 对不上。
+    -- HDR 片源先做色调映射（只作用于 select 选中的帧），再缩放/补边
+    local hdr_chain = hdr_filter_chain(session)
+
     local vf = string.format(
-        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,%s)',%s," ..
+        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,%s)',%s%s," ..
         "showinfo,tile=%dx%d:padding=0:margin=0,format=yuvj422p",
-        fmt_num(session.interval), scale_pad, o.cols, o.rows)
+        fmt_num(session.interval), hdr_chain, scale_pad, o.cols, o.rows)
 
     local args = {ff, "-hide_banner", "-nostdin", "-nostats",
         "-loglevel", "info", "-progress", prog_file}
+    if session.hdr_backend == "placebo" then
+        -- libplacebo 滤镜需要显式提供 Vulkan 设备
+        for _, a in ipairs({"-init_hw_device", "vulkan=vk",
+            "-filter_hw_device", "vk"}) do
+            args[#args + 1] = a
+        end
+    end
     if o.fast_decode then
         -- -skip_loop_filter 是解码器选项，必须放在 -i 之前；240px 输出下去块
         -- 效应基本被缩放平均掉（实测 300s/1080p HEVC 10bit 生成快约 12%）
@@ -1868,15 +1978,34 @@ generate = function(session, force)
         mp.osd_message("正在生成进度条缩略图…", 3)
     end
     start_progress(session, prog_file)
+    args = wrap_priority(args)
     dbg("ffmpeg 抽帧: %s", table.concat(args, " "))
+
+    -- libplacebo 不可用（无 Vulkan / 驱动问题 / 其它任意失败）时，同一会话内改用 zscale 重试一次。
+    -- 注：包装优先级后 status 是 cmd 的退出码，失败通常表现为“抽不到帧”。
+    local function try_hdr_fallback(reason)
+        if not session.hdr or session.hdr_backend ~= "placebo" then return false end
+        if tostring(o.hdr_tonemap or "auto"):lower() ~= "auto" then return false end
+        if session.hdr_retried then return false end
+        session.hdr_retried = true
+        session.hdr_backend = "zscale"
+        hdr_placebo_failed = true   -- 后续 HDR 片源直接用 zscale，不再白付一次失败
+        stop_progress()
+        os.remove(prog_file)
+        dbg("HDR 色调映射：libplacebo 失败（%s），回退 zscale 重试", tostring(reason))
+        generate(session, true)
+        return true
+    end
 
     run_ffmpeg(args, token, function(ok, res)
         if not ok then
+            if try_hdr_fallback("status=" .. tostring(res and res.status)) then return end
             return fail("ffmpeg 抽帧失败 (status=" .. tostring(res and res.status) .. ")", res)
         end
 
         local times = parse_showinfo(res and res.stderr or "")
         if #times == 0 then
+            if try_hdr_fallback("没有抽到帧") then return end
             return fail("无法从 ffmpeg 输出中解析抽帧时间戳", res)
         end
 
@@ -1990,9 +2119,15 @@ local function prepare_session()
     -- 严格按配置的间隔取帧
     local interval = o.interval
 
-    dbg("会话: duration=%ss interval=%ss 预计 %d 张, 单张 %dx%d（%s 英寸宽）",
+    -- HDR 色调映射：只对 PQ/HLG 生效，且参与缓存 key（旧的灰度缓存不能复用）
+    local hdr = detect_hdr()
+    local backend = hdr and hdr_backend() or nil
+    hdr = backend ~= nil
+
+    dbg("会话: duration=%ss interval=%ss 预计 %d 张, 单张 %dx%d（%s 英寸宽）%s",
         fmt_num(duration), fmt_num(interval), math.floor(duration / interval) + 1,
-        tw, th, fmt_num(tw / PX_PER_INCH))
+        tw, th, fmt_num(tw / PX_PER_INCH),
+        hdr and string.format("，HDR 色调映射 %s", backend) or "")
 
     local key_src = table.concat({
         CACHE_VERSION, path, tostring(info.size or 0), tostring(info.mtime or 0),
@@ -2001,6 +2136,10 @@ local function prepare_session()
     -- 非默认画质才写进 key：默认值保持旧 key，不必重建已有缓存
     if o.jpeg_quality ~= PAGE_QUALITY then
         key_src = key_src .. "|q" .. o.jpeg_quality
+    end
+    -- 只让 HDR 片源换 key：SDR 的旧缓存继续有效。曲线也进 key（换 tone-mapping 后重生）。
+    if hdr then
+        key_src = key_src .. "|hdr=tm1:" .. tone_mapping_name()
     end
     local key = string.format("v%d_%s", CACHE_VERSION, cache_hash(key_src))
 
@@ -2012,6 +2151,8 @@ local function prepare_session()
         tw = tw,
         th = th,
         interval = interval,
+        hdr = hdr,
+        hdr_backend = backend,
     }
 end
 
@@ -2117,6 +2258,50 @@ mp.register_script_message("thumbpreview-toggle", function()
         update_hover()
     end
     mp.osd_message(o.enabled and "进度条缩略图: 开" or "进度条缩略图: 关", 1)
+end)
+
+-- 解析 yes/no/toggle（无参数视为 toggle）；参数非法返回 nil
+local function parse_toggle(arg, current)
+    local v = tostring(arg or "toggle"):lower()
+    if v == "yes" or v == "on" or v == "1" then return true end
+    if v == "no" or v == "off" or v == "0" then return false end
+    if v == "toggle" or v == "" then return not current end
+    return nil
+end
+
+-- 只开关“悬停时显示图块”：生成/缓存/手动预览（thumbpreview-preview）都不受影响
+mp.register_script_message("thumbpreview-hover", function(arg)
+    local value = parse_toggle(arg, o.hover_preview)
+    if value == nil then
+        mp.osd_message("用法: script-message thumbpreview-hover [yes|no|toggle]", 3)
+        return
+    end
+    o.hover_preview = value
+    if value then
+        update_hover()
+    else
+        S.hover = nil
+        hide_preview()
+        release_all_pages()   -- 立即删临时页，不留在磁盘上
+    end
+    mp.osd_message(value and "悬停缩略图: 开" or "悬停缩略图: 关", 1)
+end)
+
+-- 只开关“生成中预览”：关闭后要等整部视频生成完成才显示（保留悬停位置，完成后自动出现）
+mp.register_script_message("thumbpreview-generating", function(arg)
+    local value = parse_toggle(arg, o.preview_while_generating)
+    if value == nil then
+        mp.osd_message("用法: script-message thumbpreview-generating [yes|no|toggle]", 3)
+        return
+    end
+    o.preview_while_generating = value
+    if value then
+        update_hover()
+    else
+        hide_preview()        -- 立即收起生成中正在显示的页
+        release_all_pages()
+    end
+    mp.osd_message(value and "生成中预览: 开" or "生成中预览: 关", 1)
 end)
 
 mp.register_script_message("thumbpreview-interval", function(sec)

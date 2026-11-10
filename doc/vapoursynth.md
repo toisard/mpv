@@ -1,9 +1,10 @@
 # VapourSynth 插帧
 
-本项目使用 VapourSynth 作为运动补偿插帧（MEMC）运行时，提供两类预设：
+本项目使用 VapourSynth 作为运动补偿插帧（MEMC）运行时，提供三类预设：
 
 - **MVTools**：CPU 运动补偿，兼容性好，支持 10-bit
 - **SVPFlow**：GPU/OpenCL，SDR 8-bit
+- **RIFE v4.6**：神经网络补帧，Vulkan（ncnn），A 卡 / N 卡通用（`Alt+5`，默认关闭）
 
 VapourSynth 运行时独立放在 `vapoursynth/`，mpv 根目录不会新增任何 VS DLL。
 
@@ -28,7 +29,14 @@ mpv/
 │  │  ├─ 60fps-mvtools-lq.vpy
 │  │  ├─ 60fps-mvtools-mq.vpy
 │  │  ├─ 60fps-mvtools-hq.vpy
-│  │  └─ 60fps-svpflow-mq.vpy
+│  │  ├─ 60fps-svpflow-mq.vpy
+│  │  ├─ 60fps-rife-2x.vpy                   # RIFE 2×
+│  │  ├─ plugins/                            # 仅 RIFE 用（不提交 Git）
+│  │  │  ├─ librife.dll                      # vs-rife 插件
+│  │  │  └─ MiscFilters.dll                  # SCDetect
+│  │  └─ models/rife-v4.6/                   # RIFE v4.6 模型（不提交 Git）
+│  │     ├─ flownet.param
+│  │     └─ flownet.bin
 │  └─ scripts/vs-interp.lua                  # 开关、OSD、失败提示
 └─ installer/
    ├─ install-vapoursynth.ps1                # VS + MVTools + SVPFlow
@@ -78,6 +86,7 @@ powershell -ExecutionPolicy Bypass -File installer\install-vapoursynth.ps1 -Prox
 | `Alt+2` | MVTools MQ（默认推荐） |
 | `Alt+3` | MVTools HQ（1080p 高画质） |
 | `Alt+4` | SVPFlow MQ（GPU，SDR） |
+| `Alt+5` | RIFE v4.6 Vulkan（2×，默认关闭） |
 | `Alt+0` | 关闭 VS 插帧 |
 | `Alt+i` | 查看当前状态 |
 
@@ -93,6 +102,8 @@ powershell -ExecutionPolicy Bypass -File installer\install-vapoursynth.ps1 -Prox
 6. `.vpy` 输出 60fps：
    - MVTools：`mv.Super` / `mv.Analyse` / `mv.BlockFPS`
    - SVPFlow：`svp1.Super` / `svp1.Analyse` / `svp2.SmoothFps`
+   - RIFE：`core.std.LoadPlugin`（显式加载 `vs/plugins/`）→ `core.misc.SCDetect` →
+     `core.rife.RIFE(factor=2)` → 用 `std.AssumeFPS` 输出 2× 帧率
 
 mpv 的 `vf vapoursynth` 在每次 seek 时会销毁并重新执行 `.vpy`（见 mpv 源码
 `video/filter/vf_vapoursynth.c`）。MVTools/SVPFlow 的重建耗时约 50ms，拖动进度条
@@ -114,6 +125,28 @@ MVTools 预设的主要差异：
 
 SVPFlow 脚本顶部的 `GPU = 1` 表示使用 OpenCL。GPU 初始化失败时会自动回退到 `GPU = 0`（纯 CPU）。
 
+### RIFE（`60fps-rife-2x.vpy`）
+
+脚本顶部可调：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `GPU_ID` | `0` | ncnn 设备序号；`-1` = 自动。双显卡机器上自动可能选到核显（慢 4 倍），建议明确指定 |
+| `GPU_THREAD` | `1` | 1~4，越大越吃显存 |
+| `FACTOR_NUM/DEN` | `2/1` | 2× 补帧：24→48、25→50、30→60 |
+| `MAX_INFER_W/H` | `1920×1080` | 推理尺寸上限；超过则先缩小推理再放大回原尺寸 |
+| `MAX_SRC_FPS` | `45` | 源帧率 ≥ 该值直接透传（2× 后收益小、开销大） |
+| `SC_THRESHOLD` | `0.1` | 场景切换检测阈值，避免跨镜头插出鬼影 |
+
+实测（RX 9070 XT，VS 直测单次推理）：720p ≈ 14ms、1080p ≈ 29–34ms、1440p ≈ 57–74ms；
+即 1080p 最多能支撑约 30fps 的 2× 实时补帧。
+
+启用条件与回退：
+
+- 源为 **SDR**（PQ / HLG / BT.2020 会被 `vs-interp.lua` 拒绝并提示，因为 RIFE 不做色调映射）；
+- `plugins/`、`models/` 文件齐全（缺失时 Lua 直接拒绝并提示路径）；
+- 初始化异常（驱动 / 显存 / 模型）时 vpy 打印原因并退回原片输出，不黑屏。
+
 ## 已知限制
 
 - **VFR 视频**：`container_fps` 不可靠时脚本会直接原样输出，不插帧。
@@ -121,6 +154,12 @@ SVPFlow 脚本顶部的 `GPU = 1` 表示使用 OpenCL。GPU 初始化失败时�
 - **SVPFlow 只支持 8-bit YUV420P8**：HDR / 10-bit 片源请用 MVTools。
 - **4K + MVTools**：CPU 压力较大，建议 LQ 或 SVPFlow。
 - **`hwdec=auto`**：VS 滤镜需要系统内存帧，mpv 会自动下载。若出现掉帧，可把 `mpv.conf` 改成 `hwdec=auto-copy`。
+- **RIFE 不支持 HDR**：脚本未做色调映射，PQ / HLG / BT.2020 源会被拒绝（用 MVTools）。
+- **RIFE 的模型路径不能含中文**：ncnn 用 ANSI `fopen` 读 `.param/.bin`，UTF-8 中文路径会报
+  `RIFE: failed to load model`。播放器放在中文目录下时，需要把 `models/rife-v4.6` 换到纯 ASCII 路径
+  并修改 vpy 里的 `MODEL_DIR`。
+- **RIFE 与 4K**：4K 源建议不要开，或把 `MAX_INFER_W/H` 降到 `1280×720` 并接受画质损失；
+  4K 24fps 的预算是 41.7ms，1080p 推理已经接近上限。
 
 ## 排错
 
@@ -176,16 +215,21 @@ powershell -ExecutionPolicy Bypass -File installer\uninstall-vapoursynth.ps1 -Re
 
 ## 关于 RIFE / DRBA
 
-本仓库曾包含 RIFE v4.6 与 DRBA v2 lite 的 DirectML 预设（`Alt+5` / `Alt+6`），
-但在当前环境的 vsort + DirectML 组合下无法稳定工作，已撤回：
+**当前状态**：RIFE v4.6 已通过 **Vulkan（ncnn）** 重新接入（`Alt+5`，默认关闭）。
 
-- 预设脚本、快捷键和 `installer/install-vs-mlrt.ps1` 均已移除；
-- 相关文件仍可从 Git 历史 `be33d71` 找回，例如
-  `git show be33d71:portable_config/vs/60fps-rife-dml.vpy`；
-- `vapoursynth/` 下的 `vsort.dll`、`vsort/`（onnxruntime/DirectML）、`models/` 和
-  `vsmlrt.py` 也已删除，运行时现在只保留 MVTools 与 SVPFlow；需要重试时先按上面的
-  Git 历史恢复脚本和预设，再重新安装。
+- 运行文件（不提交 Git，放在 `portable_config/vs/` 下）：
+  - `plugins/librife.dll`（vs-rife 插件）、`plugins/MiscFilters.dll`（SCDetect）
+  - `models/rife-v4.6/flownet.param`、`flownet.bin`
+  - 目前是从 `mpv-Yaozhi` 发行包的
+    `portable_config/experimental/video-enhancement/rife-ncnn-vulkan/runtime` 复制而来，
+    也可从上游 [HolyWu/vs-rife](https://github.com/HolyWu/vs-rife) 与 RIFE v4.6 模型自取；
+- 只需 Vulkan 驱动（A 卡 / N 卡 / 核显都可），**不需要** CUDA / TensorRT；
+  `nvidia_hq`（TensorRT FP16）属于 Yaozhi 的另一条后端，本项目未接入；
+- 早先的 **DirectML（vsort）** 版本已在 R81 下撤回，`Alt+5` / `Alt+6` 已不再指向它：
+  - 旧脚本仍可从 Git 历史 `be33d71` 找回，例如
+    `git show be33d71:portable_config/vs/60fps-rife-dml.vpy`；
+  - `vapoursynth/` 下的 `vsort.dll`、`vsort/`（onnxruntime/DirectML）、`models/` 和
+    `vsmlrt.py` 也已删除，运行时只保留 MVTools / SVPFlow / RIFE(Vulkan)。
 
-如果之后要重新尝试，先确认三件事：vsort 是否仍依赖 VapourSynth API3（R80+ 已移除）、
-DirectML 适配器与驱动是否可用、ONNX 模型的输入输出是否与 `vsmlrt.py` 的封装一致。
-当前运行时已升级到 R81；若重试时拿到的 vsort 仍是 API3 构建，需要临时装回 R79。
+如果之后要试 TensorRT：需要 RTX 40/50 系显卡，并把 `ai_device.py` / `prepare-ai.py` 那套设备与
+模型准备流程一起接进来，属于独立工作量。
