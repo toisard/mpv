@@ -135,9 +135,11 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 
 **工作方式**
 
-1. **一次 ffmpeg 调用**完成：按 `interval` 抽帧 → 缩放到固定尺寸（`thumb_size` 英寸，按 96 DPI 换算，默认 2.5 in = 240×135；视频按比例缩进 + 居中补边，不变形）
+1. **一次 ffmpeg 调用**完成：按 `interval` 抽帧 → **HDR 片源先做色调映射**（PQ/HLG → BT.709，
+   libplacebo，失败自动回退 zscale）→ 缩放到固定尺寸（`thumb_size` 英寸，按 96 DPI 换算，默认 2.5 in = 240×135；视频按比例缩进 + 居中补边，不变形）
    → 拼图（`tile`）→ 输出 **MJPEG** 页（`-q:v 4`，不再写 BGRA）；
    `fast_decode=yes`（默认）时额外加 `-skip_loop_filter all -sws_flags fast_bilinear`，实测 300s/1080p HEVC 10bit 生成快约 12%；
+   生成进程默认以 `belownormal` 优先级运行（`gen_priority`，仅 Windows），减少与主画面的抢核；
 2. 同时生成 WebVTT，记录「时间区间 → 第几页 + `#xywh` 裁剪区」；
 3. 悬停显示图块（不是整页）：
    - **完整缓存 / 命中缓存（默认）**：`thumbdec.dll` 在 mpv 进程内解码 JPEG 页，
@@ -153,6 +155,8 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 5. **生成中也能预览**：已写出的页可直接显示；页还没写出来时立即隐藏旧缩略图，
    并在生成中每 0.4 秒自动重试（页写出后鼠标不动也会显示），缩略图上方不绘制任何文字；
    无 VTT 时按 `interval` 估算映射，生成完成自动换成精确的 VTT 映射。
+   可用 `preview_while_generating=no`（`Alt+g`）改成“生成完才显示”；
+   另有 `hover_preview=no`（`Alt+y`）只关悬停显示、不影响生成与缓存。
 
 **技术流程（实现视角）**
 
@@ -166,7 +170,7 @@ graph LR
     B --> C{meta.txt 存在?}
     C -->|是| D[读 VTT/meta<br/>S.ready=true]
     C -->|否| E[一次 ffmpeg 抽帧]
-    E --> F[select + scale/pad + showinfo + tile<br/>→ MJPEG 页]
+    E --> F[select → HDR 色调映射（可选）<br/>→ scale/pad → showinfo → tile → MJPEG 页]
     E --> G[-progress → OSD 百分比]
     F --> H[showinfo 时间戳 → thumbs.vtt]
     H --> I[最后写 meta.txt<br/>= 缓存完整]
@@ -174,12 +178,14 @@ graph LR
 ```
 
 1. `prepare_session()`：只处理本地文件、有时长、有视频轨；
-   `key = v7_<hash64(路径|大小|mtime|interval|tw|th|cols|rows[|q])>`。
+   `key = v7_<hash64(路径|大小|mtime|interval|tw|th|cols|rows[|q][|hdr=tm1:<曲线>])>`
+   —— 只有 HDR 片源多一段 HDR 后缀（SDR 旧缓存继续有效）。
 2. 完整缓存（`meta.txt` 存在）→ 读 `thumbs.vtt` + `meta.txt`，不重新生成。
 3. 未命中 → **一次 ffmpeg 完成全部工作**：
 
    ```text
    select='isnan(prev_selected_t)+gte(t-prev_selected_t,<interval>)'
+   # 仅 HDR（PQ/HLG）：libplacebo 或 zscale 色调映射到 BT.709
    scale=<tw>:<th>:force_original_aspect_ratio=decrease:force_divisible_by=2
    pad=<tw>:<th>:(ow-iw)/2:(oh-ih)/2,setsar=1
    showinfo
@@ -189,6 +195,8 @@ graph LR
    ```
 
    `fast_decode=yes` 时追加 `-skip_loop_filter all -sws_flags fast_bilinear`；
+   HDR 且用 libplacebo 时额外加 `-init_hw_device vulkan=vk -filter_hw_device vk`；
+   `gen_priority` 非 `normal` 时整个命令由 `cmd /c start "" /b /<level> /wait` 包裹；
    `-progress` 写进度文件供 OSD 轮询。
 4. `showinfo` 的真实时间戳写 VTT（不用 `i*interval`，避免累积误差）；
    页非空校验后**最后**写 `meta.txt`（存在即视为完整）。
@@ -234,6 +242,9 @@ graph LR
 | 图块原子写盘 | 0.89ms |
 | `overlay-add`（129KB） | 0.14ms |
 | 从视频现抽 1 帧（对照） | 273–459ms |
+| HDR 色调映射（20s HLG 片段，整片生成） | 关闭 0.28s；zscale 0.32s；libplacebo 1.53s（含 Vulkan 初始化 ≈1s） |
+| HDR 色调映射开销（4K120） | 20s 段（解 2400 帧 / 抽 5 帧）：无映射 6.19s、zscale 5.97s、libplacebo 6.32s；40s 段（抽 9 帧）：zscale 12.72s、libplacebo 12.86s → 长片 ≈+1%，短片以 Vulkan 初始化为主 |
+| 生成优先级 `belownormal` | 同片段 1.11s → 1.25s（约 +13%，换主画面更稳） |
 
 ### 与 mpv 官方能力的关系
 
@@ -299,7 +310,7 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
 
 - 位置由 `cache_dir` 决定（留空 = `~~/cache/thumbpreview`，`~~/cache` 不存在则 `~~/thumbpreview`）；
   key 形如 `v7_<16 位哈希>`，不含视频名；哈希覆盖文件路径、大小、修改时间与抽帧参数，
-  同文件同参数只生成一次；
+  同文件同参数只生成一次；HDR 片源额外带 `|hdr=tm1:<tone-mapping 曲线>`，换曲线会重生；
 - 目录内容：`sheet_%03d.jpg`（每页一张 MJPEG）、`thumbs.vtt`、
   `meta.txt`（记录 `page_format=jpeg`、页尺寸等，最后写入，存在即视为完整）、
   `last_used`（LRU 时间）、`lock_<pid>`（运行中的实例标记，退出时删除）；
@@ -441,6 +452,16 @@ mpv 官方不实现缩略图生成：OSC 只提供 `user-data/osc/draw-preview` 
 - 同一页的错误（缺页/解码失败）只报一次 `error`，之后同页降为 `debug`，
   避免鼠标移动时反复刷日志；
 - `loop-file` 重播同一文件时不会重复生成（按缓存 key 判定）。
+- HDR：只有 `video-params/gamma` 为 `pq`/`hlg` 才插色调映射链（BT.2020 原色的 SDR 不重映射）；
+  曲线跟随播放器的 `tone-mapping`（zscale 不支持的曲线映射到 `hable`），
+  `auto` 下 libplacebo 失败则同一会话回退 zscale 并记住（`hdr_placebo_failed`），
+  避免每个 HDR 片源都先白失败一次；回退只重试一次，不会循环。
+- 生成优先级：Windows 上用 `cmd /c start "" /b /<level> /wait` 包一层（子进程继承优先级，
+  stderr 仍回到 mpv，abort 时实测无残留 ffmpeg）；参数含 `& | < > ^ "` 时自动放弃包装，
+  因为 cmd 会重新解析命令行（`%03d` 这种单个 `%` 不受影响）。代价是 `result.status` 变成
+  cmd 的退出码，失败通常表现为“抽不到帧”；不用 PowerShell 包装是为了避免跨 shell 的引号风险。
+- 删缓存前校验目录名：只接受 `<root>/v<数字>_*`，拒绝删缓存根本身，
+  避免参数传错时一次清空全部缓存。
 
 ### Lua 脚本
 

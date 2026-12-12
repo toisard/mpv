@@ -26,6 +26,10 @@
 !portable_config/shaders/*/README.md
 
 !doc/vapoursynth.md
+!doc/mpv-manual-stable.md
+!doc/mpv-manual-zh.md
+!doc/mpv-manual/
+!doc/mpv-manual/**
 
 !installer/install-vapoursynth.ps1
 !installer/uninstall-vapoursynth.ps1
