@@ -42,6 +42,9 @@
 !/.src/cplugin/audioviz/Makefile
 !/.src/cplugin/audioviz/mpv/client.h
 !/.src/cplugin/openfile/openfile.c
+!/.src/cplugin/openfile/openfile-dialog.c
+!/.src/cplugin/openfile/dialog.c
+!/.src/cplugin/openfile/dialog.h
 !/.src/cplugin/openfile/Makefile
 !/.src/cplugin/openfile/mpv/client.h
 

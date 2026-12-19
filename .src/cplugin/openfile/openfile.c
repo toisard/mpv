@@ -2,12 +2,12 @@
  * openfile cplugin
  *
  * Windows file dialog helper for mpv:
- *   - native IFileOpenDialog (Windows Vista+/Windows 10/11 style)
- *   - three actions: open media file(s), add subtitle(s), add audio track(s)
- *   - commands received via script-message-to openfile <action>
- *   - dialog runs on its own STA UI thread; results are executed on the
- *     script thread via mpv_command
- *   - pure C, no FFmpeg/Lua dependency, no disk cache
+ *   - 三个动作：打开媒体文件（可多选）、添加字幕、添加音轨
+ *   - 收到 script-message-to openfile <action> 后，后台线程启动同目录的
+ *     openfile-dialog.exe 弹出系统文件对话框（独立进程 ACP=936，避免 mpv 的
+ *     activeCodePage=UTF-8 导致 desktop.ini 中 GBK 名称乱码）
+ *   - 后台线程读取结果后经队列交给脚本线程，由脚本线程执行 mpv 命令（不阻塞事件循环）
+ *   - 纯 C，不依赖 FFmpeg/Lua，不写磁盘缓存
  */
 #define _CRT_SECURE_NO_WARNINGS
 #ifndef UNICODE
@@ -21,10 +21,6 @@
 #endif
 
 #include <windows.h>
-#include <knownfolders.h>
-#include <shlobj.h>
-#include <shobjidl.h>
-#include <shlwapi.h>
 #include <wchar.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -34,41 +30,37 @@
 
 #include <mpv/client.h>
 
-#define PLUGIN_VERSION "1.0.0"
+#include "dialog.h"
+
+#define PLUGIN_VERSION "1.1.1"
 #define LOG_TRUNCATE_BYTES (2 * 1024 * 1024)
-#define MAX_FILES 256
-#define PATH_CAP 4096
-
-typedef enum {
-    ACTION_OPEN = 0,
-    ACTION_SUB,
-    ACTION_AUDIO,
-} ActionKind;
-
-typedef struct {
-    ActionKind kind;
-    int count;
-    wchar_t **paths;
-} DialogResult;
-
-typedef struct {
-    HWND hwnd;
-    HANDLE thread;
-    HANDLE ready_event;
-    HANDLE request_event;
-    volatile LONG exit_flag;
-    CRITICAL_SECTION cs;
-    ActionKind req_kind;
-    int req_present;
-    DialogResult result;
-    int result_ready;
-} UiContext;
 
 static mpv_handle *g_mpv;
 static FILE *g_log;
 static SRWLOCK g_log_lock = SRWLOCK_INIT;
 static int g_log_lines;
-static UiContext g_ui;
+static wchar_t g_helper_path[OPENFILE_PATH_CAP];
+
+/* 后台对话框线程与结果队列 */
+typedef struct {
+    ActionKind kind;
+    int count;
+    wchar_t **paths;
+} PendingResult;
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    HANDLE thread;
+    HANDLE request_event;
+    volatile LONG exit_flag;
+    volatile LONG running;
+    ActionKind req_kind;
+    int req_present;
+    PendingResult result;
+    int result_ready;
+} DialogContext;
+
+static DialogContext g_dlg;
 
 /* ------------------------------------------------------------------------- */
 /* Basic helpers                                                             */
@@ -158,315 +150,161 @@ static void show_text(const char *text)
     mpv_command(g_mpv, args);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Dialog result queue                                                       */
-/* ------------------------------------------------------------------------- */
-
-static void free_result(DialogResult *res)
+static void locate_helper(void)
 {
-    if (!res)
+    g_helper_path[0] = L'\0';
+    HMODULE self = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(const void *)&locate_helper, &self))
         return;
-    for (int i = 0; i < res->count; i++)
-        free(res->paths[i]);
-    free(res->paths);
-    res->paths = NULL;
-    res->count = 0;
-}
-
-/* ------------------------------------------------------------------------- */
-/* UI thread: STA + IFileOpenDialog                                          */
-/* ------------------------------------------------------------------------- */
-
-static const wchar_t *SUBTITLE_EXTS[] = {
-    L"*.srt", L"*.ass", L"*.ssa", L"*.vtt", L"*.sub", L"*.idx", L"*.sup",
-    L"*.lrc", L"*.pgs", NULL,
-};
-
-static const wchar_t *AUDIO_EXTS[] = {
-    L"*.mp3", L"*.flac", L"*.aac", L"*.m4a", L"*.opus", L"*.ogg", L"*.wav",
-    L"*.wma", L"*.ape", L"*.alac", L"*.ac3", L"*.eac3", L"*.dts", L"*.thd",
-    NULL,
-};
-
-static const wchar_t *MEDIA_EXTS[] = {
-    L"*.mkv", L"*.mp4", L"*.avi", L"*.mov", L"*.wmv", L"*.flv", L"*.ts",
-    L"*.m2ts", L"*.webm", L"*.mpg", L"*.mpeg", L"*.m4v", L"*.rmvb", L"*.3gp",
-    L"*.mp3", L"*.flac", L"*.wav", L"*.aac", L"*.m4a", L"*.opus", L"*.ogg",
-    L"*.wma", L"*.jpg", L"*.png", L"*.bmp", L"*.gif",
-    NULL,
-};
-
-static wchar_t *join_wildcards(const wchar_t *const *exts)
-{
-    size_t total = 1;
-    for (int i = 0; exts[i]; i++)
-        total += wcslen(exts[i]) + 1;
-    wchar_t *out = malloc(total * sizeof(wchar_t));
-    if (!out)
-        return NULL;
-    out[0] = L'\0';
-    for (int i = 0; exts[i]; i++) {
-        if (i)
-            wcscat(out, L";");
-        wcscat(out, exts[i]);
-    }
-    return out;
-}
-
-static void build_videos_dir(wchar_t *out, int out_count)
-{
-    out[0] = L'\0';
-    wchar_t *home = NULL;
-    if (FAILED(SHGetKnownFolderPath(&FOLDERID_Videos, 0, NULL, &home)) ||
-        !home) {
-        if (home)
-            CoTaskMemFree(home);
-        SHGetKnownFolderPath(&FOLDERID_Profile, 0, NULL, &home);
-    }
-    if (home) {
-        wcsncpy(out, home, (size_t)out_count - 1);
-        out[out_count - 1] = L'\0';
-        CoTaskMemFree(home);
-    }
-}
-
-static void add_filter(COMDLG_FILTERSPEC *items, int *n, const wchar_t *name,
-                       wchar_t **spec_buf, const wchar_t *const *exts)
-{
-    wchar_t *joined = join_wildcards(exts);
-    if (!joined)
+    wchar_t path[OPENFILE_PATH_CAP];
+    DWORD n = GetModuleFileNameW(self, path, OPENFILE_PATH_CAP);
+    if (n == 0 || n >= OPENFILE_PATH_CAP)
         return;
-    items[*n].pszName = name;
-    items[*n].pszSpec = joined;
-    spec_buf[*n] = joined;
-    (*n)++;
+    wchar_t *slash = wcsrchr(path, L'\\');
+    if (!slash)
+        return;
+    *slash = L'\0';
+    swprintf(g_helper_path, OPENFILE_PATH_CAP, L"%ls\\openfile-dialog.exe",
+             path);
 }
 
-static DialogResult show_dialog(HWND owner, ActionKind kind)
+/* ------------------------------------------------------------------------- */
+/* Result handling (script thread)                                           */
+/* ------------------------------------------------------------------------- */
+
+static void free_paths(wchar_t **paths, int count)
 {
-    DialogResult res = {0};
-    res.kind = kind;
-
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (FAILED(hr)) {
-        log_line("dialog: CoInitializeEx failed 0x%08lx", (unsigned long)hr);
-        return res;
-    }
-
-    IFileOpenDialog *dlg = NULL;
-    hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
-                          &IID_IFileOpenDialog, (void **)&dlg);
-    if (FAILED(hr) || !dlg) {
-        log_line("dialog: CoCreateInstance failed 0x%08lx", (unsigned long)hr);
-        CoUninitialize();
-        return res;
-    }
-
-    DWORD opts = 0;
-    if (SUCCEEDED(dlg->lpVtbl->GetOptions(dlg, &opts))) {
-        opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
-        if (kind == ACTION_OPEN)
-            opts |= FOS_ALLOWMULTISELECT;
-        dlg->lpVtbl->SetOptions(dlg, opts);
-    }
-
-    switch (kind) {
-    case ACTION_SUB:
-        dlg->lpVtbl->SetTitle(dlg, L"添加字幕");
-        break;
-    case ACTION_AUDIO:
-        dlg->lpVtbl->SetTitle(dlg, L"添加音轨");
-        break;
-    default:
-        dlg->lpVtbl->SetTitle(dlg, L"打开文件");
-        break;
-    }
-
-    /* Filters */
-    COMDLG_FILTERSPEC filters[4] = {0};
-    wchar_t *spec_buf[4] = {0};
-    int nf = 0;
-    if (kind == ACTION_SUB) {
-        add_filter(filters, &nf, L"字幕文件", spec_buf, SUBTITLE_EXTS);
-        add_filter(filters, &nf, L"所有文件", spec_buf, (const wchar_t *const[]){L"*.*", NULL});
-    } else if (kind == ACTION_AUDIO) {
-        add_filter(filters, &nf, L"音频文件", spec_buf, AUDIO_EXTS);
-        add_filter(filters, &nf, L"所有文件", spec_buf, (const wchar_t *const[]){L"*.*", NULL});
-    } else {
-        add_filter(filters, &nf, L"媒体文件", spec_buf, MEDIA_EXTS);
-        add_filter(filters, &nf, L"所有文件", spec_buf, (const wchar_t *const[]){L"*.*", NULL});
-    }
-    dlg->lpVtbl->SetFileTypes(dlg, (UINT)nf, filters);
-    dlg->lpVtbl->SetFileTypeIndex(dlg, 1);
-
-    /* Initial folder: user's Videos directory */
-    wchar_t videos[PATH_CAP];
-    build_videos_dir(videos, PATH_CAP);
-    if (videos[0]) {
-        IShellItem *folder = NULL;
-        if (SUCCEEDED(SHCreateItemFromParsingName(videos, NULL, &IID_IShellItem,
-                                                  (void **)&folder)) &&
-            folder) {
-            dlg->lpVtbl->SetDefaultFolder(dlg, folder);
-            folder->lpVtbl->Release(folder);
-        }
-    }
-
-    hr = dlg->lpVtbl->Show(dlg, owner);
-    if (FAILED(hr)) {
-        log_line("dialog: Show failed 0x%08lx", (unsigned long)hr);
-        for (int i = 0; i < nf; i++)
-            free(spec_buf[i]);
-        dlg->lpVtbl->Release(dlg);
-        CoUninitialize();
-        return res;
-    }
-
-    IFileOpenDialog *multi = NULL;
-    if (kind == ACTION_OPEN) {
-        dlg->lpVtbl->QueryInterface(dlg, &IID_IFileOpenDialog,
-                                   (void **)&multi);
-    }
-    IShellItemArray *items = NULL;
-    if (kind == ACTION_OPEN && multi) {
-        if (FAILED(multi->lpVtbl->GetResults(multi, &items)) || !items)
-            items = NULL;
-    } else {
-        IShellItem *item = NULL;
-        if (SUCCEEDED(dlg->lpVtbl->GetResult(dlg, &item)) && item) {
-            SHCreateShellItemArrayFromShellItem(item, &IID_IShellItemArray,
-                                                (void **)&items);
-            item->lpVtbl->Release(item);
-        }
-    }
-
-    if (items) {
-        DWORD count = 0;
-        items->lpVtbl->GetCount(items, &count);
-        if (count > MAX_FILES)
-            count = MAX_FILES;
-        res.paths = calloc(count ? count : 1, sizeof(wchar_t *));
-        if (res.paths) {
-            for (DWORD i = 0; i < count; i++) {
-                IShellItem *item = NULL;
-                if (FAILED(items->lpVtbl->GetItemAt(items, i, &item)) || !item)
-                    continue;
-                PWSTR pws = NULL;
-                if (SUCCEEDED(item->lpVtbl->GetDisplayName(item,
-                                                           SIGDN_FILESYSPATH,
-                                                           &pws)) &&
-                    pws) {
-                    size_t len = wcslen(pws) + 1;
-                    wchar_t *copy = malloc(len * sizeof(wchar_t));
-                    if (copy) {
-                        wmemcpy(copy, pws, len);
-                        res.paths[res.count++] = copy;
-                    }
-                    CoTaskMemFree(pws);
-                }
-                item->lpVtbl->Release(item);
-            }
-        }
-        items->lpVtbl->Release(items);
-    }
-
-    if (multi)
-        multi->lpVtbl->Release(multi);
-    for (int i = 0; i < nf; i++)
-        free(spec_buf[i]);
-    dlg->lpVtbl->Release(dlg);
-    CoUninitialize();
-    return res;
+    if (!paths)
+        return;
+    for (int i = 0; i < count; i++)
+        free(paths[i]);
+    free(paths);
 }
 
-static DWORD WINAPI ui_thread(void *unused)
+/* 读取 helper 写入的结果文件（UTF-16LE 无 BOM：首行数量，其后每行一个路径）。
+ * 返回读到的路径数；格式异常时 *out_error 置 1（与“取消/0 个文件”区分）。 */
+static int read_result_file(const wchar_t *path, wchar_t ***out_paths,
+                            int *out_error)
 {
-    (void)unused;
-    /* Register a message-only window so PostMessage can wake this thread */
-    WNDCLASSW wc = {0};
-    wc.lpfnWndProc = DefWindowProcW;
-    wc.hInstance = GetModuleHandleW(NULL);
-    wc.lpszClassName = L"openfile_ui_msg";
-    RegisterClassW(&wc);
-    HWND msgwin = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
-                                  HWND_MESSAGE, NULL, wc.hInstance, NULL);
-    g_ui.hwnd = msgwin;
-    SetEvent(g_ui.ready_event);
+    *out_paths = NULL;
+    *out_error = 0;
+    FILE *f = NULL;
+    if (FAILED(_wfopen_s(&f, path, L"rb")) || !f) {
+        *out_error = 1;
+        return 0;
+    }
 
-    while (1) {
-        MSG msg;
-        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        WaitForSingleObject(g_ui.request_event, 50);
-        if (InterlockedCompareExchange(&g_ui.exit_flag, 0, 0))
-            break;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0 || (size & 1)) {
+        fclose(f);
+        *out_error = 1;
+        return 0;
+    }
+    wchar_t *buf = malloc((size_t)size + sizeof(wchar_t));
+    if (!buf) {
+        fclose(f);
+        *out_error = 1;
+        return 0;
+    }
+    size_t got = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    if (got != (size_t)size) {
+        free(buf);
+        *out_error = 1;
+        return 0;
+    }
+    buf[size / 2] = L'\0';
 
-        ActionKind kind = ACTION_OPEN;
-        int has_req = 0;
-        EnterCriticalSection(&g_ui.cs);
-        if (g_ui.req_present) {
-            kind = g_ui.req_kind;
-            g_ui.req_present = 0;
-            has_req = 1;
-        }
-        LeaveCriticalSection(&g_ui.cs);
-        if (!has_req)
+    /* 去掉可能的 BOM */
+    wchar_t *p = buf;
+    if (*p == 0xFEFF)
+        p++;
+
+    /* 首行必须是纯数字（允许空格），否则视为损坏 */
+    wchar_t *nl = wcschr(p, L'\n');
+    if (!nl) {
+        free(buf);
+        *out_error = 1;
+        return 0;
+    }
+    int count = 0;
+    int digits = 0;
+    for (wchar_t *q = p; q < nl; q++) {
+        if (*q == L'\r' || *q == L' ' || *q == L'\t')
             continue;
-
-        DialogResult res = show_dialog(NULL, kind);
-        EnterCriticalSection(&g_ui.cs);
-        if (g_ui.result_ready)
-            free_result(&g_ui.result);
-        g_ui.result = res;
-        g_ui.result_ready = 1;
-        LeaveCriticalSection(&g_ui.cs);
-        mpv_wakeup(g_mpv);
+        if (*q < L'0' || *q > L'9') {
+            free(buf);
+            *out_error = 1;
+            return 0;
+        }
+        if (count < 100000)
+            count = count * 10 + (int)(*q - L'0');
+        digits++;
     }
-    if (msgwin)
-        DestroyWindow(msgwin);
-    UnregisterClassW(wc.lpszClassName, wc.hInstance);
-    return 0;
+    if (!digits) {
+        free(buf);
+        *out_error = 1;
+        return 0;
+    }
+    if (count > OPENFILE_MAX_FILES)
+        count = OPENFILE_MAX_FILES;
+
+    p = nl + 1;
+    wchar_t **paths = calloc(count ? (size_t)count : 1, sizeof(wchar_t *));
+    if (!paths) {
+        free(buf);
+        *out_error = 1;
+        return 0;
+    }
+    int n = 0;
+    while (*p && n < count) {
+        wchar_t *e = wcschr(p, L'\n');
+        size_t len = e ? (size_t)(e - p) : wcslen(p);
+        while (len > 0 && (p[len - 1] == L'\r' || p[len - 1] == L'\n'))
+            len--;
+        if (len > 0) {
+            wchar_t *copy = malloc((len + 1) * sizeof(wchar_t));
+            if (!copy)
+                break;
+            wmemcpy(copy, p, len);
+            copy[len] = L'\0';
+            paths[n++] = copy;
+        }
+        if (!e)
+            break;
+        p = e + 1;
+    }
+    free(buf);
+    *out_paths = paths;
+    return n;
 }
 
-/* ------------------------------------------------------------------------- */
-/* mpv side                                                                  */
-/* ------------------------------------------------------------------------- */
-
-static void request_dialog(ActionKind kind)
+static void execute_result(ActionKind kind, wchar_t **paths, int count)
 {
-    EnterCriticalSection(&g_ui.cs);
-    g_ui.req_kind = kind;
-    g_ui.req_present = 1;
-    LeaveCriticalSection(&g_ui.cs);
-    SetEvent(g_ui.request_event);
-}
+    const char *verb = openfile_action_name(kind);
+    log_line("action %s: %d file(s)", verb, count);
 
-static void execute_result(DialogResult *res)
-{
-    const char *verb = "open";
-    if (res->kind == ACTION_SUB)
-        verb = "sub";
-    else if (res->kind == ACTION_AUDIO)
-        verb = "audio";
-    log_line("action %s: %d file(s)", verb, res->count);
-
-    if (res->count == 0) {
+    if (count == 0) {
         show_text("已取消");
         return;
     }
 
     int ok_count = 0;
-    for (int i = 0; i < res->count; i++) {
-        char *utf8 = wide_to_utf8_alloc(res->paths[i]);
+    for (int i = 0; i < count; i++) {
+        char *utf8 = wide_to_utf8_alloc(paths[i]);
         if (!utf8)
             continue;
         int r = -1;
-        if (res->kind == ACTION_OPEN) {
-            const char *args[] = {"loadfile", utf8, "replace", NULL};
+        if (kind == ACTION_OPEN) {
+            /* 多选：全部加入播放列表，第一个立即播放，其余排在后面 */
+            const char *args[] = {"loadfile", utf8, i == 0 ? "replace" : "append",
+                                  NULL};
             r = mpv_command(g_mpv, args);
-        } else if (res->kind == ACTION_SUB) {
+        } else if (kind == ACTION_SUB) {
             const char *args[] = {"sub-add", utf8, "auto", NULL};
             r = mpv_command(g_mpv, args);
         } else {
@@ -481,24 +319,172 @@ static void execute_result(DialogResult *res)
     }
 
     char text[128];
-    if (ok_count == res->count) {
+    if (ok_count == count) {
         snprintf(text, sizeof(text), "已处理 %d 个文件", ok_count);
     } else {
-        snprintf(text, sizeof(text), "已处理 %d/%d 个文件", ok_count,
-                 res->count);
+        snprintf(text, sizeof(text), "已处理 %d/%d 个文件", ok_count, count);
     }
     show_text(text);
 }
 
-static ActionKind parse_action(const char *s)
+/* 取回后台线程的结果并执行（脚本线程调用） */
+static void process_result(void)
 {
-    if (!s)
-        return ACTION_OPEN;
-    if (_stricmp(s, "sub") == 0 || _stricmp(s, "subtitle") == 0)
-        return ACTION_SUB;
-    if (_stricmp(s, "audio") == 0)
-        return ACTION_AUDIO;
-    return ACTION_OPEN;
+    PendingResult res = {0};
+    int has = 0;
+    EnterCriticalSection(&g_dlg.cs);
+    if (g_dlg.result_ready) {
+        res.kind = g_dlg.result.kind;
+        res.count = g_dlg.result.count;
+        res.paths = g_dlg.result.paths;
+        g_dlg.result.paths = NULL;
+        g_dlg.result.count = 0;
+        g_dlg.result_ready = 0;
+        has = 1;
+    }
+    LeaveCriticalSection(&g_dlg.cs);
+    if (!has)
+        return;
+    execute_result(res.kind, res.paths, res.count);
+    free_paths(res.paths, res.count);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Dialog thread                                                             */
+/* ------------------------------------------------------------------------- */
+
+/* 启动 helper 并等待其结束，返回 helper 退出码（失败返回 -1） */
+static DWORD run_helper(ActionKind kind, const wchar_t *result_path)
+{
+    wchar_t cmdline[OPENFILE_PATH_CAP * 2];
+    if (g_helper_path[0] == L'\0')
+        return (DWORD)-1;
+    int len = swprintf(cmdline, OPENFILE_PATH_CAP * 2,
+                       L"\"%ls\" %hs \"%ls\" %lu", g_helper_path,
+                       openfile_action_name(kind), result_path,
+                       (unsigned long)GetCurrentProcessId());
+    if (len < 0 || len >= OPENFILE_PATH_CAP * 2)
+        return (DWORD)-1;
+
+    log_line("helper: %ls", cmdline);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessW(g_helper_path, cmdline, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        log_line("helper: CreateProcess failed %lu", GetLastError());
+        return (DWORD)-1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
+static void handle_request(ActionKind kind)
+{
+    wchar_t result_path[MAX_PATH];
+    result_path[0] = L'\0';
+    DWORD n = GetTempPathW(MAX_PATH, result_path);
+    if (n == 0 || n >= MAX_PATH) {
+        log_line("helper: GetTempPathW failed %lu", GetLastError());
+        EnterCriticalSection(&g_dlg.cs);
+        g_dlg.result.kind = kind;
+        g_dlg.result.count = 0;
+        g_dlg.result.paths = NULL;
+        g_dlg.result_ready = 1;
+        LeaveCriticalSection(&g_dlg.cs);
+        return;
+    }
+    swprintf(result_path + n, MAX_PATH - n, L"openfile-%lu-%lu.tmp",
+             (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetTickCount64());
+    DeleteFileW(result_path);
+
+    DWORD code = run_helper(kind, result_path);
+    log_line("helper: exit %lu", (unsigned long)code);
+
+    wchar_t **paths = NULL;
+    int count = 0;
+    int format_error = 0;
+    if (code == 0) {
+        count = read_result_file(result_path, &paths, &format_error);
+        if (format_error)
+            log_line("helper: result file invalid");
+    }
+    DeleteFileW(result_path);
+
+    EnterCriticalSection(&g_dlg.cs);
+    if (g_dlg.result_ready) {
+        free_paths(g_dlg.result.paths, g_dlg.result.count);
+        g_dlg.result.paths = NULL;
+        g_dlg.result.count = 0;
+    }
+    if (format_error) {
+        log_line("helper: result parse error");
+        g_dlg.result.kind = kind;
+        g_dlg.result.count = 0;
+        g_dlg.result.paths = NULL;
+    } else {
+        g_dlg.result.kind = kind;
+        g_dlg.result.count = count;
+        g_dlg.result.paths = paths;
+        paths = NULL;
+    }
+    g_dlg.result_ready = 1;
+    LeaveCriticalSection(&g_dlg.cs);
+    free_paths(paths, count);
+
+    mpv_wakeup(g_mpv);
+}
+
+static DWORD WINAPI dialog_thread(void *unused)
+{
+    (void)unused;
+    while (!InterlockedCompareExchange(&g_dlg.exit_flag, 0, 0)) {
+        WaitForSingleObject(g_dlg.request_event, 50);
+        if (InterlockedCompareExchange(&g_dlg.exit_flag, 0, 0))
+            break;
+
+        ActionKind kind = ACTION_OPEN;
+        int has_req = 0;
+        EnterCriticalSection(&g_dlg.cs);
+        if (g_dlg.req_present) {
+            kind = g_dlg.req_kind;
+            g_dlg.req_present = 0;
+            has_req = 1;
+        }
+        LeaveCriticalSection(&g_dlg.cs);
+        if (!has_req)
+            continue;
+
+        handle_request(kind);
+        InterlockedExchange(&g_dlg.running, 0);
+    }
+    return 0;
+}
+
+static void request_dialog(ActionKind kind)
+{
+    if (!g_dlg.thread || !g_dlg.request_event) {
+        log_line("dialog: thread unavailable");
+        show_text("无法启动文件对话框");
+        return;
+    }
+    if (InterlockedCompareExchange(&g_dlg.running, 1, 0) != 0) {
+        log_line("dialog: already running");
+        show_text("对话框已打开");
+        return;
+    }
+    EnterCriticalSection(&g_dlg.cs);
+    g_dlg.req_kind = kind;
+    g_dlg.req_present = 1;
+    LeaveCriticalSection(&g_dlg.cs);
+    SetEvent(g_dlg.request_event);
 }
 
 static void handle_client_message(mpv_event_client_message *msg)
@@ -510,7 +496,14 @@ static void handle_client_message(mpv_event_client_message *msg)
     log_line("client-message: %s %s", cmd, arg ? arg : "");
 
     if (strcmp(cmd, "openfile") == 0 || strcmp(cmd, "open") == 0) {
-        request_dialog(parse_action(arg));
+        ActionKind kind = ACTION_OPEN;
+        if (arg) {
+            if (_stricmp(arg, "sub") == 0 || _stricmp(arg, "subtitle") == 0)
+                kind = ACTION_SUB;
+            else if (_stricmp(arg, "audio") == 0)
+                kind = ACTION_AUDIO;
+        }
+        request_dialog(kind);
     } else if (strcmp(cmd, "openfile-sub") == 0) {
         request_dialog(ACTION_SUB);
     } else if (strcmp(cmd, "openfile-audio") == 0) {
@@ -520,24 +513,6 @@ static void handle_client_message(mpv_event_client_message *msg)
         snprintf(text, sizeof(text), "openfile %s", PLUGIN_VERSION);
         show_text(text);
     }
-}
-
-static int process_result(void)
-{
-    int handled = 0;
-    EnterCriticalSection(&g_ui.cs);
-    if (g_ui.result_ready) {
-        DialogResult res = g_ui.result;
-        memset(&g_ui.result, 0, sizeof(g_ui.result));
-        g_ui.result_ready = 0;
-        LeaveCriticalSection(&g_ui.cs);
-        execute_result(&res);
-        free_result(&res);
-        handled = 1;
-    } else {
-        LeaveCriticalSection(&g_ui.cs);
-    }
-    return handled;
 }
 
 __declspec(dllexport) int mpv_open_cplugin(mpv_handle *handle)
@@ -563,17 +538,15 @@ __declspec(dllexport) int mpv_open_cplugin(mpv_handle *handle)
             g_log = _wfopen(wpath, truncate ? L"w" : L"a");
         }
     }
-    log_line("loaded %s client=%s api=%lu", PLUGIN_VERSION,
-             mpv_client_name(handle), mpv_client_api_version());
+    locate_helper();
+    log_line("loaded %s client=%s api=%lu helper=%ls", PLUGIN_VERSION,
+             mpv_client_name(handle), mpv_client_api_version(), g_helper_path);
 
-    InitializeCriticalSection(&g_ui.cs);
-    g_ui.ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    g_ui.request_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g_ui.thread = CreateThread(NULL, 0, ui_thread, NULL, 0, NULL);
-    if (g_ui.thread && g_ui.ready_event)
-        WaitForSingleObject(g_ui.ready_event, 2000);
-    if (!g_ui.thread)
-        log_line("ui: CreateThread failed %lu", GetLastError());
+    InitializeCriticalSection(&g_dlg.cs);
+    g_dlg.request_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_dlg.thread = CreateThread(NULL, 0, dialog_thread, NULL, 0, NULL);
+    if (!g_dlg.thread)
+        log_line("dialog: CreateThread failed %lu", GetLastError());
 
     while (1) {
         mpv_event *event = mpv_wait_event(handle, -1);
@@ -595,22 +568,24 @@ __declspec(dllexport) int mpv_open_cplugin(mpv_handle *handle)
     }
 
 shutdown:
-    InterlockedExchange(&g_ui.exit_flag, 1);
-    if (g_ui.request_event)
-        SetEvent(g_ui.request_event);
-    if (g_ui.thread) {
-        WaitForSingleObject(g_ui.thread, 5000);
-        CloseHandle(g_ui.thread);
+    InterlockedExchange(&g_dlg.exit_flag, 1);
+    if (g_dlg.request_event)
+        SetEvent(g_dlg.request_event);
+    if (g_dlg.thread) {
+        WaitForSingleObject(g_dlg.thread, 5000);
+        CloseHandle(g_dlg.thread);
     }
-    EnterCriticalSection(&g_ui.cs);
-    if (g_ui.result_ready)
-        free_result(&g_ui.result);
-    LeaveCriticalSection(&g_ui.cs);
-    if (g_ui.ready_event)
-        CloseHandle(g_ui.ready_event);
-    if (g_ui.request_event)
-        CloseHandle(g_ui.request_event);
-    DeleteCriticalSection(&g_ui.cs);
+    EnterCriticalSection(&g_dlg.cs);
+    free_paths(g_dlg.result.paths, g_dlg.result.count);
+    g_dlg.result.paths = NULL;
+    g_dlg.result.count = 0;
+    g_dlg.result_ready = 0;
+    LeaveCriticalSection(&g_dlg.cs);
+    if (g_dlg.request_event) {
+        CloseHandle(g_dlg.request_event);
+        g_dlg.request_event = NULL;
+    }
+    DeleteCriticalSection(&g_dlg.cs);
 
     if (g_log) {
         fflush(g_log);

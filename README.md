@@ -24,6 +24,7 @@ mpv/
 │  ├─ plugins/thumbpreview.dll      # 缩略图 C 插件（本地构建产物，不入库）
 │  ├─ plugins/audioviz.dll          # 音频垂直条可视化 C 插件（本地构建产物，不入库）
 │  ├─ plugins/openfile.dll          # 系统文件对话框 C 插件（本地构建产物，不入库）
+│  ├─ plugins/openfile-dialog.exe   # 系统文件对话框 helper（本地构建产物，不入库）
 │  ├─ script-opts/thumbpreview.conf # 缩略图插件配置
 │  ├─ script-opts/audioviz.conf     # 音频可视化插件配置
 │  ├─ scripts/                      # Lua 脚本
@@ -55,7 +56,7 @@ mpv/
 | 安装脚本 | `installer/install-vapoursynth.ps1`、`installer/uninstall-vapoursynth.ps1` |
 | 插件源码 | `.src/cplugin/thumbpreview/`、`.src/cplugin/audioviz/`、`.src/cplugin/openfile/` 下的源码/Makefile/mpv/client.h |
 
-**不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`portable_config/plugins/audioviz.dll`、`portable_config/plugins/openfile.dll`、`*.glsl` 着色器本体、
+**不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`portable_config/plugins/audioviz.dll`、`portable_config/plugins/openfile.dll`、`portable_config/plugins/openfile-dialog.exe`、`*.glsl` 着色器本体、
 `portable_config/vs/` 插帧脚本、`vapoursynth/` 运行时、日志/缓存/截图/字体、
 `.tmp/`（含编译工具链）、`.refs/`、`.backup/`、`.test/`。
 
@@ -161,8 +162,10 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 
 ### 系统文件对话框
 
-由纯 C 插件 `openfile.dll` 实现：使用 Windows `IFileOpenDialog` 弹出系统对话框，
-支持打开媒体文件（可多选）、添加字幕、添加音轨。快捷键 `Ctrl+o`（打开）、
+由纯 C 插件 `openfile.dll` 实现：通过同目录的 `openfile-dialog.exe`（独立进程，ACP=936）
+弹出 Windows `IFileOpenDialog` 系统对话框，支持打开媒体文件（可多选）、添加字幕、添加音轨；
+helper 进程避免 mpv 的 UTF-8 代码页导致 `desktop.ini` 中 GBK 本地化文件夹名乱码。
+初始目录为当前用户的 Videos 目录（不记忆上次位置）。快捷键 `Ctrl+o`（打开）、
 `Alt+s`（字幕）、`Alt+a`（音轨），详细说明见 [`doc/openfile.md`](doc/openfile.md)。
 
 ---
