@@ -14,6 +14,9 @@
 local mp = require "mp"
 local msg = require "mp.msg"
 
+-- OSD 消息显示时长（秒）；mp.osd_message 的第二个参数单位为秒
+local OSD_SECONDS = 2
+
 local function is_exclusive()
     local v = mp.get_property_native("audio-exclusive", nil)
     if type(v) == "boolean" then
@@ -44,7 +47,7 @@ end
 
 local function show_status(prefix)
     local text = fmt_state(prefix)
-    mp.osd_message(text, 2000)
+    mp.osd_message(text, OSD_SECONDS)
     msg.info(text)
 end
 
@@ -61,7 +64,7 @@ local function set_mode(want, quiet)
     end)
     if not ok then
         local text = "切换音频独占失败：" .. tostring(err)
-        mp.osd_message(text, 3000)
+        mp.osd_message(text, 3)
         msg.error(text)
         return
     end

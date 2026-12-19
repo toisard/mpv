@@ -1,15 +1,13 @@
 -- 播放进度条（底部全宽）
 --
 -- 功能：在播放器窗口底部显示一条与窗口等宽的进度条：
---   已播放部分为蓝色，未播放部分为白色；
---   只在播放器界面（OSC）自动隐藏后显示，界面显示时隐藏。
+--   已播放部分为蓝色，未播放部分为白色；播放期间一直显示。
 --
 -- 配置：portable_config/script-opts/progressbar.conf
 --   enabled=yes        总开关
 --   height=4           进度条高度（像素，OSD 像素）
 --   played_color=3A8DFF  已播放颜色（RRGGBB）
 --   rest_color=FFFFFF    未播放颜色（RRGGBB）
---   hide_timeout=500   与 OSC 相同的隐藏延时（毫秒）：界面活动后多久算自动隐藏
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -21,7 +19,6 @@ local options = {
     height = 4,
     played_color = "3A8DFF",
     rest_color = "FFFFFF",
-    hide_timeout = 500,
 }
 mp_options.read_options(options, "progressbar")
 
@@ -41,7 +38,6 @@ end
 
 local enabled = to_bool(options.enabled, true)
 local bar_height = math.max(1, math.floor(tonumber(options.height) or 4))
-local hide_timeout_ms = math.max(0, math.floor(tonumber(options.hide_timeout) or 500))
 
 local function parse_color(v, default)
     if type(v) ~= "string" then
@@ -64,30 +60,9 @@ local played_bgr = bgr(parse_color(options.played_color, "3A8DFF"))
 local rest_bgr = bgr(parse_color(options.rest_color, "FFFFFF"))
 
 local overlay = mp.create_osd_overlay("ass-events")
-
--- 记录最近一次“界面活动”时间（鼠标在窗口内移动）
-local last_activity = -1e9
-local last_mouse_x, last_mouse_y = nil, nil
 local shown = false
 local tick_timer = nil
 local last_draw = ""
-
-local function mark_activity()
-    last_activity = mp.get_time()
-end
-
--- 判断 OSC 是否已自动隐藏
-local function osc_hidden()
-    local vis = mp.get_property_native("user-data/osc/visibility")
-    if vis == "always" then
-        return false
-    end
-    if vis == "never" then
-        return true
-    end
-    -- auto：按 OSC 的鼠标活动自动隐藏延时判断
-    return (mp.get_time() - last_activity) * 1000.0 >= hide_timeout_ms
-end
 
 local function remove_overlay()
     if shown then
@@ -103,10 +78,6 @@ local function update_overlay()
         return
     end
     if mp.get_property_bool("idle-active") then
-        remove_overlay()
-        return
-    end
-    if not osc_hidden() then
         remove_overlay()
         return
     end
@@ -190,29 +161,6 @@ local function tick()
     update_overlay()
 end
 
-local function on_mouse_pos(_, pos)
-    if type(pos) ~= "table" then
-        return
-    end
-    if not pos.hover then
-        -- 鼠标离开窗口：OSC 会被立即隐藏，视为界面活动结束
-        last_mouse_x, last_mouse_y = nil, nil
-        mark_activity()
-        return
-    end
-    if pos.x == nil or pos.y == nil then
-        return
-    end
-    if last_mouse_x == pos.x and last_mouse_y == pos.y then
-        return
-    end
-    last_mouse_x, last_mouse_y = pos.x, pos.y
-    mark_activity()
-end
-
--- 界面活动只依靠鼠标在窗口内移动（与 OSC 的 show/hide 触发一致）；
--- 点击/滚轮不另加键绑定，避免影响 input.conf 的原有绑定。
-
 -- 只观察播放状态与时间，驱动进度条刷新
 mp.observe_property("time-pos", "number", tick)
 mp.observe_property("percent-pos", "number", tick)
@@ -221,11 +169,8 @@ mp.observe_property("seeking", "bool", tick)
 mp.observe_property("duration", "number", tick)
 mp.observe_property("osd-dimensions", "native", tick)
 mp.observe_property("idle-active", "bool", tick)
-mp.observe_property("mouse-pos", "native", on_mouse_pos)
-mp.observe_property("user-data/osc/visibility", "native", tick)
 
 mp.register_event("file-loaded", function()
-    mark_activity()
     if not tick_timer then
         tick_timer = mp.add_periodic_timer(0.25, tick)
     end
@@ -235,7 +180,6 @@ end)
 mp.register_event("end-file", remove_overlay)
 mp.register_event("shutdown", remove_overlay)
 
-mp.register_script_message("progressbar-activity", mark_activity)
 mp.register_script_message("progressbar-toggle", function(arg)
     if arg == nil or arg == "" or arg == "toggle" then
         enabled = not enabled
@@ -247,10 +191,10 @@ mp.register_script_message("progressbar-toggle", function(arg)
     else
         remove_overlay()
     end
-    mp.osd_message("progressbar: " .. (enabled and "enabled" or "disabled"), 1500)
+    mp.osd_message("progressbar: " .. (enabled and "enabled" or "disabled"), 1.5)
 end)
 
-msg.info(string.format("progressbar loaded: enabled=%s height=%d hide_timeout=%d played=%s rest=%s",
-    tostring(enabled), bar_height, hide_timeout_ms,
+msg.info(string.format("progressbar loaded: enabled=%s height=%d played=%s rest=%s",
+    tostring(enabled), bar_height,
     parse_color(options.played_color, "3A8DFF"),
     parse_color(options.rest_color, "FFFFFF")))
