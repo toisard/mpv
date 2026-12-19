@@ -47,6 +47,7 @@ mpv/
 | 主配置 | `portable_config/{mpv,input,obs,watch,screenshot,fonts}.conf` |
 | 插件配置 | `portable_config/script-opts/thumbpreview.conf`、`portable_config/script-opts/audioviz.conf` |
 | 脚本 | `portable_config/scripts/*.lua` |
+| 脚本配置 | `portable_config/script-opts/sort.conf` |
 | 着色器文档 | `portable_config/shaders/README.md`、`portable_config/shaders/*/README.md` |
 | 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/audioviz.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
 | 安装脚本 | `installer/install-vapoursynth.ps1`、`installer/uninstall-vapoursynth.ps1` |
@@ -94,6 +95,7 @@ mpv/
 | `Alt+0` / `Alt+i` | 关闭插帧 / 查询插帧状态 |
 | `Alt+t` | 缩略图预览开关 |
 | `Alt+v` | 音频垂直条可视化开关（仅纯音频） |
+| `Alt+e` | 音频输出共享/独占切换 |
 | `Ctrl+q` | 退出并保存播放进度 |
 
 
@@ -144,6 +146,7 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 | `ipc.lua` | 按进程号建立命名管道 `\\.\pipe\mpv_<pid>`，供外部控制 |
 | `test.lua` | 脚本模板（`F1` 触发，当前为空实现） |
 | `audio-exclusive.lua` | 运行时切换音频输出共享/独占（`script-message-to audio_exclusive audio-exclusive-toggle`） |
+| `sort.lua` | 按目录排序播放：直接打开目录或 `sort:<目录>`、`sort-name:`、`sort-created:`（创建时间）、`sort-modified:`（修改时间）、`sort-size:`（默认按名称，`enabled` / `always_sort` / `default_sort` 等配置见 `script-opts/sort.conf`） |
 
 ### 音频可视化
 

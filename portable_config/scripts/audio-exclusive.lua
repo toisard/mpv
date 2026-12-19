@@ -1,5 +1,8 @@
 -- 音频输出共享/独占动态切换（运行时重载 WASAPI 输出）
 --
+-- 快捷键（input.conf）：
+--   Alt+e script-message-to audio_exclusive audio-exclusive-toggle
+--
 -- 用法（input.conf 或命令控制台）：
 --   script-message-to audio_exclusive audio-exclusive-toggle [yes|no|toggle]
 --   script-message-to audio_exclusive audio-exclusive-exclusive
