@@ -143,6 +143,7 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 | `info.lua` | 把时间/时长/文件名/路径/当前字幕复制到剪贴板 |
 | `ipc.lua` | 按进程号建立命名管道 `\\.\pipe\mpv_<pid>`，供外部控制 |
 | `test.lua` | 脚本模板（`F1` 触发，当前为空实现） |
+| `audio-exclusive.lua` | 运行时切换音频输出共享/独占（`script-message-to audio_exclusive audio-exclusive-toggle`） |
 
 ### 音频可视化
 
