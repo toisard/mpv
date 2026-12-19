@@ -22,15 +22,18 @@ mpv/
 │  ├─ watch.conf                    # 续播、观看历史
 │  ├─ screenshot.conf  fonts.conf   # 截图、字体
 │  ├─ plugins/thumbpreview.dll      # 缩略图 C 插件（本地构建产物，不入库）
+│  ├─ plugins/audioviz.dll          # 音频垂直条可视化 C 插件（本地构建产物，不入库）
 │  ├─ script-opts/thumbpreview.conf # 缩略图插件配置
+│  ├─ script-opts/audioviz.conf     # 音频可视化插件配置
 │  ├─ scripts/                      # Lua 脚本
 │  ├─ vs/                           # VapourSynth 插帧脚本（不入库）
 │  ├─ shaders/                      # 370 个 GLSL 着色器 + 每目录说明文档
 │  └─ fonts/  cache/  logs/  screenshots/
 ├─ vapoursynth/                     # VapourSynth 独立运行时（不入库）
 ├─ installer/                       # 安装 / 注册 / 更新脚本
-├─ doc/                             # 文档（VapourSynth、mpv 手册中文版、thumbpreview 插件说明）
+├─ doc/                             # 文档（VapourSynth、mpv 手册中文版、thumbpreview/audioviz 插件说明）
 ├─ .src/cplugin/thumbpreview/        # 缩略图 C 插件源码（入库）
+├─ .src/cplugin/audioviz/            # 音频可视化 C 插件源码（入库）
 ├─ .tmp/                            # 临时开发目录（不入库：编译工具链）
 ├─ .refs/  .backup/  .test/         # 本地参考 / 备份 / 测试素材（不入库）
 ```
@@ -42,14 +45,14 @@ mpv/
 | 类别 | 路径 |
 |---|---|
 | 主配置 | `portable_config/{mpv,input,obs,watch,screenshot,fonts}.conf` |
-| 插件配置 | `portable_config/script-opts/thumbpreview.conf` |
+| 插件配置 | `portable_config/script-opts/thumbpreview.conf`、`portable_config/script-opts/audioviz.conf` |
 | 脚本 | `portable_config/scripts/*.lua` |
 | 着色器文档 | `portable_config/shaders/README.md`、`portable_config/shaders/*/README.md` |
-| 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
+| 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/audioviz.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
 | 安装脚本 | `installer/install-vapoursynth.ps1`、`installer/uninstall-vapoursynth.ps1` |
-| 插件源码 | `.src/cplugin/thumbpreview/thumbpreview.c`、`Makefile`、`mpv/client.h` |
+| 插件源码 | `.src/cplugin/thumbpreview/`、`.src/cplugin/audioviz/` 下的源码/Makefile/mpv/client.h |
 
-**不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`*.glsl` 着色器本体、
+**不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`portable_config/plugins/audioviz.dll`、`*.glsl` 着色器本体、
 `portable_config/vs/` 插帧脚本、`vapoursynth/` 运行时、日志/缓存/截图/字体、
 `.tmp/`（含编译工具链）、`.refs/`、`.backup/`、`.test/`。
 
@@ -90,6 +93,7 @@ mpv/
 | `Alt+1` ~ `Alt+5` | 开启 VapourSynth 插帧（MVTools LQ/MQ/HQ、SVPFlow MQ、RIFE） |
 | `Alt+0` / `Alt+i` | 关闭插帧 / 查询插帧状态 |
 | `Alt+t` | 缩略图预览开关 |
+| `Alt+v` | 音频垂直条可视化开关（仅纯音频） |
 | `Ctrl+q` | 退出并保存播放进度 |
 
 
@@ -139,6 +143,12 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 | `info.lua` | 把时间/时长/文件名/路径/当前字幕复制到剪贴板 |
 | `ipc.lua` | 按进程号建立命名管道 `\\.\pipe\mpv_<pid>`，供外部控制 |
 | `test.lua` | 脚本模板（`F1` 触发，当前为空实现） |
+
+### 音频可视化
+
+由纯 C 插件 `audioviz.dll` 实现：仅对纯音频文件生效，使用同进程隐藏 libmpv 实例
+输出 PCM（命名管道）→ C FFT → `overlay-add` 垂直频谱条。快捷键 `Alt+v` 开关，
+配置见 `portable_config/script-opts/audioviz.conf`，详细说明见 [`doc/audioviz.md`](doc/audioviz.md)。
 
 ---
 

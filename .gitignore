@@ -14,6 +14,7 @@
 
 !portable_config/scripts/*.lua
 !portable_config/script-opts/thumbpreview.conf
+!portable_config/script-opts/audioviz.conf
 
 # 着色器只跟踪说明文档，.glsl 本体不入库
 !portable_config/shaders/README.md
@@ -21,6 +22,7 @@
 
 !doc/vapoursynth.md
 !doc/thumbpreview.md
+!doc/audioviz.md
 !doc/mpv-manual-stable.md
 !doc/mpv-manual-zh.md
 !doc/mpv-manual/
@@ -33,6 +35,9 @@
 !/.src/cplugin/thumbpreview/thumbpreview.c
 !/.src/cplugin/thumbpreview/Makefile
 !/.src/cplugin/thumbpreview/mpv/client.h
+!/.src/cplugin/audioviz/audioviz.c
+!/.src/cplugin/audioviz/Makefile
+!/.src/cplugin/audioviz/mpv/client.h
 
 # 本地参考与备份目录，不入库
 /.refs/
