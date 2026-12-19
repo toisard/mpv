@@ -25,6 +25,7 @@
 !doc/vapoursynth.md
 !doc/thumbpreview.md
 !doc/audioviz.md
+!doc/openfile.md
 !doc/mpv-manual-stable.md
 !doc/mpv-manual-zh.md
 !doc/mpv-manual/
@@ -40,6 +41,9 @@
 !/.src/cplugin/audioviz/audioviz.c
 !/.src/cplugin/audioviz/Makefile
 !/.src/cplugin/audioviz/mpv/client.h
+!/.src/cplugin/openfile/openfile.c
+!/.src/cplugin/openfile/Makefile
+!/.src/cplugin/openfile/mpv/client.h
 
 # 本地参考与备份目录，不入库
 /.refs/
