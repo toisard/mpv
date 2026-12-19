@@ -13,6 +13,7 @@
 !portable_config/watch.conf
 
 !portable_config/scripts/*.lua
+!portable_config/script-opts/thumbpreview.conf
 
 # 着色器只跟踪说明文档，.glsl 本体不入库
 !portable_config/shaders/README.md
@@ -28,6 +29,13 @@
 !installer/install-vapoursynth.ps1
 !installer/uninstall-vapoursynth.ps1
 
+# 插件源码入库（编译工具链仍在 .tmp，不入库）
+!/.src/cplugin/thumbpreview/thumbpreview.c
+!/.src/cplugin/thumbpreview/Makefile
+!/.src/cplugin/thumbpreview/mpv/client.h
+
 # 本地参考与备份目录，不入库
 /.refs/
 /.backup/
+/.test/
+/.tmp/

@@ -3,7 +3,7 @@
 Windows 下的便携版 [mpv](https://mpv.io/) 播放器配置仓库。
 只对配置、脚本与文档做版本控制，播放器二进制、着色器本体、VapourSynth 运行时不入库。
 
-- **mpv**：`v0.41.0-1227-ge471496c5`（2026-10-21 构建）
+- **mpv**：`v0.42.0-269-gafd386480`（2026-12-10 构建）
 - **系统**：Windows 11 26200，Radeon RX 9070 XT，4K @144 Hz HDR
 - **渲染**：`vo=gpu-next` + `gpu-api=d3d11` + `gpu-context=d3d11,winvk`
 
@@ -14,21 +14,25 @@ Windows 下的便携版 [mpv](https://mpv.io/) 播放器配置仓库。
 ```
 mpv/
 ├─ mpv.exe  mpv.com                 # 播放器（不入库）
-├─ ffmpeg.exe  yt-dlp.exe  deno.exe # 辅助工具（不入库）
+├─ ffmpeg.exe  yt-dlp.exe  deno.exe # 辅助工具（不入库；缩略图插件已不使用 ffmpeg.exe）
 ├─ portable_config/                 # 便携配置（mpv 启动时自动加载）
-│  ├─ mpv.conf                      # 主配置
+│  ├─ mpv.conf                      # 主配置（含缩略图插件 script=）
 │  ├─ input.conf                    # 快捷键
 │  ├─ obs.conf                      # OSD / OSC 外观
 │  ├─ watch.conf                    # 续播、观看历史
 │  ├─ screenshot.conf  fonts.conf   # 截图、字体
+│  ├─ plugins/thumbpreview.dll      # 缩略图 C 插件（本地构建产物，不入库）
+│  ├─ script-opts/thumbpreview.conf # 缩略图插件配置
 │  ├─ scripts/                      # Lua 脚本
 │  ├─ vs/                           # VapourSynth 插帧脚本（不入库）
 │  ├─ shaders/                      # 370 个 GLSL 着色器 + 每目录说明文档
 │  └─ fonts/  cache/  logs/  screenshots/
 ├─ vapoursynth/                     # VapourSynth 独立运行时（不入库）
 ├─ installer/                       # 安装 / 注册 / 更新脚本
-├─ doc/                             # 文档（VapourSynth、mpv 手册中文版等）
-└─ .backup/                         # 旧配置备份（不入库）
+├─ doc/                             # 文档（VapourSynth、mpv 手册中文版、thumbpreview 插件说明）
+├─ .src/cplugin/thumbpreview/        # 缩略图 C 插件源码（入库）
+├─ .tmp/                            # 临时开发目录（不入库：编译工具链）
+├─ .refs/  .backup/  .test/         # 本地参考 / 备份 / 测试素材（不入库）
 ```
 
 ## 版本控制范围
@@ -38,13 +42,16 @@ mpv/
 | 类别 | 路径 |
 |---|---|
 | 主配置 | `portable_config/{mpv,input,obs,watch,screenshot,fonts}.conf` |
+| 插件配置 | `portable_config/script-opts/thumbpreview.conf` |
 | 脚本 | `portable_config/scripts/*.lua` |
 | 着色器文档 | `portable_config/shaders/README.md`、`portable_config/shaders/*/README.md` |
 | 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
 | 安装脚本 | `installer/install-vapoursynth.ps1`、`installer/uninstall-vapoursynth.ps1` |
+| 插件源码 | `.src/cplugin/thumbpreview/thumbpreview.c`、`Makefile`、`mpv/client.h` |
 
-**不入库**：`mpv.exe` 等二进制、`*.glsl` 着色器本体、`portable_config/vs/` 插帧脚本、
-`vapoursynth/` 运行时、日志/缓存/截图/字体。
+**不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`*.glsl` 着色器本体、
+`portable_config/vs/` 插帧脚本、`vapoursynth/` 运行时、日志/缓存/截图/字体、
+`.tmp/`（含编译工具链）、`.refs/`、`.backup/`、`.test/`。
 
 ---
 
@@ -82,7 +89,9 @@ mpv/
 | `1` `2` `3` `0` | 切换着色器预设、清除着色器 |
 | `Alt+1` ~ `Alt+5` | 开启 VapourSynth 插帧（MVTools LQ/MQ/HQ、SVPFlow MQ、RIFE） |
 | `Alt+0` / `Alt+i` | 关闭插帧 / 查询插帧状态 |
+| `Alt+t` | 缩略图预览开关 |
 | `Ctrl+q` | 退出并保存播放进度 |
+
 
 ### VapourSynth 插帧
 
@@ -122,15 +131,6 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 
 带 `_RT` 后缀的着色器支持 `--glsl-shader-opts=NAME=VALUE` 运行时调参。
 
-### 进度条缩略图预览（已移除）
-
-原 `thumbpreview` 方案（JPEG sprite 页缓存 + 进程内 `thumbdec.dll` 解码）已于 2026-12-19
-手动移除：`portable_config/scripts/thumbpreview.lua`、`portable_config/script-opts/thumbpreview.conf`、
-`portable_config/plugins/thumbdec.dll` 与 `crates/thumbdec/` 均不在当前仓库中。
-完整的设计文档、配置说明与历史实测数据归档在 [`doc/thumbpreview.md`](doc/thumbpreview.md)。
-
-> 注意：`portable_config/input.conf` 中仍保留 `Alt+t/y/g/r/h` 的 thumbpreview 绑定，待确认是否清理。
-
 ### Lua 脚本
 
 | 脚本 | 作用 |
@@ -168,43 +168,6 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 - `portable_config/logs/mpv.log` 由多个实例共用，并发播放时日志内容会交错。
 - RIFE 补帧（`Alt+5`）：不支持 HDR（PQ / HLG / BT.2020 会被拒绝），模型路径不能含中文
   （ncnn 用 ANSI `fopen`）；4K 源不建议开。详见 [`doc/vapoursynth.md`](doc/vapoursynth.md)。
-
-## 开发进度
-
-> 临时记录，用于跨会话 / 上下文压缩后恢复进度。事项完成后可精简本节。
-> 最后更新：2026-12-19
-
-### 当前状态
-
-- **缩略图预览（thumbpreview）已暂时手动移除**：工作区已删除
-  `portable_config/scripts/thumbpreview.lua`、`portable_config/script-opts/thumbpreview.conf`、
-  `portable_config/plugins/thumbdec.dll` 与 `crates/thumbdec/`；
-  设计文档与历史数据归档在 [`doc/thumbpreview.md`](doc/thumbpreview.md)；
-  `input.conf` 中的快捷键绑定尚未清理；`.gitignore` 白名单已清理。
-- **RIFE v4.6（Vulkan / ncnn）补帧**（`Alt+5`，默认关闭）：
-  - `vs-interp.lua` 含 `rife` 预设 + 依赖检查 + HDR 拒绝，`input.conf` 已加 `Alt+5`；
-  - vpy 为 `vs/60fps-rife-2x.vpy`（2×：24→48 / 25→50 / 30→60），插件与模型放
-    `vs/plugins/`、`vs/models/rife-v4.6/`（均不入库）；
-  - 实测 RX 9070 XT：1080p 单次推理 29–34ms，mpv 内 30 输出帧约 0.6s（≈20ms/源帧），
-    720p ≈14ms、1440p ≈57–74ms；`gpu_id` 默认 0（独显），自动模式可能选到核显（慢 4 倍）；
-  - SDR 正常启用、HLG 被拒绝、运行文件缺失时拒绝并提示三条路径已验证；
-  - 模型路径含中文会 `RIFE: failed to load model`（ncnn ANSI `fopen`），当前路径为 ASCII；
-    TensorRT（`nvidia_hq`）后端未接入（需要 RTX 40/50）。
-- **mpv 手册中文翻译**已入库：`doc/mpv-manual-zh.md`、`doc/mpv-manual/`（属性与命令参考等章节）。
-- `vs-interp.lua`、`info.lua`、`ipc.lua`、`test.lua` 保持现状。
-- `main` 与 `origin/main` 已同步。
-
-### 近期相关提交
-
-| 提交 | 内容 |
-|---|---|
-| `5c2ba84` | Translate property and command reference entries |
-| `e8828dc` | Translate remaining mpv manual sections |
-| `bc28763` | Document HDR tone mapping and preview toggles（thumbpreview，已归档） |
-| `a4c789b` | Add Chinese translation of the mpv manual |
-| `0c13127` | Add preview toggles, HDR tone mapping, and priority（thumbpreview，已归档） |
-| `0b4f209` | Add RIFE v4.6 Vulkan interpolation preset |
-| `87882df` | Route decoder logs through the debug option（thumbpreview，已归档） |
 
 ## 许可
 
