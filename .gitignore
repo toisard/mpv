@@ -15,6 +15,7 @@
 !portable_config/scripts/*.lua
 !portable_config/script-opts/thumbpreview.conf
 !portable_config/script-opts/audioviz.conf
+!portable_config/script-opts/sort.conf
 
 # 着色器只跟踪说明文档，.glsl 本体不入库
 !portable_config/shaders/README.md
