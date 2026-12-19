@@ -11,21 +11,15 @@
 !portable_config/obs.conf
 !portable_config/screenshot.conf
 !portable_config/watch.conf
-!portable_config/常用命令.txt
 
-!portable_config/scripts/*
-
-# 缩略图解码 DLL（不能放 scripts/：mpv 会把那里的 .dll 当 cplugin 加载）
-!portable_config/plugins/thumbdec.dll
-
-# 脚本配置（script-opts）
-!portable_config/script-opts/thumbpreview.conf
+!portable_config/scripts/*.lua
 
 # 着色器只跟踪说明文档，.glsl 本体不入库
 !portable_config/shaders/README.md
 !portable_config/shaders/*/README.md
 
 !doc/vapoursynth.md
+!doc/thumbpreview.md
 !doc/mpv-manual-stable.md
 !doc/mpv-manual-zh.md
 !doc/mpv-manual/
@@ -34,7 +28,6 @@
 !installer/install-vapoursynth.ps1
 !installer/uninstall-vapoursynth.ps1
 
-# Rust 源码：缩略图解码 DLL（crates/thumbdec）
-!crates/
-!crates/**
-crates/thumbdec/target/
+# 本地参考与备份目录，不入库
+/.refs/
+/.backup/
