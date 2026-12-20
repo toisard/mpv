@@ -64,6 +64,8 @@ const pendingRejects = [];
 const starvedPieces = new Set();
 // 当前 HTTP 读取阻塞 piece 的最高优先级选区
 let readSelection = null;
+// 阻塞 piece 的下载进度：piece -> { missing, at（最近一次 missing 减少的时间，0 表示还没观察到进展） }
+const blockedPieceProgress = new Map();
 // mpv seeking 状态轮询结果（seeking 属性在播放初始化前不可用，视为 false）
 let seekingActive = false;
 let cacheDuration = 0;
@@ -84,6 +86,8 @@ const READ_PRIORITY = 20;
 const SEEK_POLL_MS = 200;
 const SEEK_UNBLOCK_DELAY_MS = 500;
 const SEEK_UNBLOCK_COOLDOWN_MS = 2000;
+// seek 目标就在阻塞分片附近时，分片超过该时长没有下载进展才解除阻塞
+const SEEK_PIECE_STALL_MS = 3000;
 const assStart = '${osd-ass-cc/0}';
 const assStop = '${osd-ass-cc/1}';
 
@@ -573,6 +577,7 @@ function updateReadSelection() {
     if (!torrent.ready || torrent.destroyed) return;
     const file = getCurrentPlaybackFile();
     const starved = getStarvedReads(file);
+    updateBlockedProgress(starved);
     starvedPieces.clear();
     for (const s of starved) starvedPieces.add(s.piece);
     const blocked = starved.length ? starved[0].piece : -1;
@@ -640,6 +645,40 @@ function abortStarvedRead(rec, piece) {
     }
     catch (_) { }
 }
+// 跟踪阻塞 piece 的下载进度（missing 持续减少说明下载正常，读操作会自然解除阻塞）
+function updateBlockedProgress(starved) {
+    const now = Date.now();
+    const seen = new Set();
+    for (const { piece } of starved) {
+        seen.add(piece);
+        const pieceObj = torrent.pieces && torrent.pieces[piece];
+        const missing = pieceObj ? pieceObj.missing : 0;
+        const prev = blockedPieceProgress.get(piece);
+        if (!prev) {
+            blockedPieceProgress.set(piece, { missing, at: 0 });
+        }
+        else if (missing < prev.missing) {
+            prev.missing = missing;
+            prev.at = now;
+        }
+        else {
+            prev.missing = missing;
+        }
+    }
+    for (const key of blockedPieceProgress.keys()) {
+        if (!seen.has(key)) blockedPieceProgress.delete(key);
+    }
+}
+// seek 目标时间按线性比例粗估字节位置，判断是否落在阻塞分片附近（±2 个分片）
+function isSeekTargetNearPiece(file, piece) {
+    if (!file || !Number.isFinite(lastSeekingPos) || !(currentDuration > 0)) return false;
+    const frac = Math.max(0, Math.min(1, lastSeekingPos / currentDuration));
+    const est = file.offset + Math.floor(frac * file.length);
+    const pieceStart = piece * torrent.pieceLength;
+    const pieceEnd = pieceStart + torrent.pieceLength;
+    const margin = torrent.pieceLength * 2;
+    return est >= pieceStart - margin && est <= pieceEnd + margin;
+}
 function checkSeekWatchdog() {
     const now = Date.now();
     if (!seekingActive || !seekingSince) return;
@@ -652,6 +691,16 @@ function checkSeekWatchdog() {
     // 只处理 seek 之前就存在、且阻塞在缺失 piece 上的响应；seek 发起后新建的请求不动
     const starved = getStarvedReads(file).filter(({ rec }) => rec.createdAt < seekingSince);
     if (!starved.length) return;
+    // 目标就在阻塞分片附近且分片仍在下载：先等分片下完（读操作自然解除阻塞），
+    // 否则中途 416 会让 FFmpeg 进入 sticky EOF，seek 读取失败后 loop-file 会跳回开头。
+    // 目标在别处或分片下载停滞时按原逻辑解除阻塞。
+    if (starved.every(({ piece }) => {
+        if (!isSeekTargetNearPiece(file, piece)) return false;
+        const prog = blockedPieceProgress.get(piece);
+        return !!prog && prog.at > 0 && now - prog.at < SEEK_PIECE_STALL_MS;
+    })) {
+        return;
+    }
     for (const { rec, piece } of starved) abortStarvedRead(rec, piece);
     lastSeekAbortAt = now;
     log('seek 等待数据阻塞，已断开阻塞的 HTTP 读取');

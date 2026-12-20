@@ -116,13 +116,19 @@ function openPlaylist() {
             continue;
         }
         if (i === 0) {
-            mp.commandv('loadfile', item);
+            mp.commandv('loadfile', item, 'replace', '-1', WEBTORRENT_FILE_OPTIONS);
         }
         else {
-            mp.commandv('loadfile', item, 'append');
+            mp.commandv('loadfile', item, 'append', '-1', WEBTORRENT_FILE_OPTIONS);
         }
     }
 }
+// WebTorrent 流文件按文件选项：禁用 demuxer 缓存 seek。
+// 读取未下载分片时 HTTP 流会阻塞，看门狗（断开 + 416）解除阻塞后，mpv/FFmpeg
+// 会把当前缓存区间标记为 EOF；启用缓存 seek 时后续拖动会被当作 in-cache seek
+// 夹到缓存末尾或跳回开头，且不会重新向 HTTP 服务器发起 range 请求。
+// 禁用后每次拖动都走底层 HTTP seek，可正常跳到其它已下载位置。
+var WEBTORRENT_FILE_OPTIONS = 'demuxer-seekable-cache=no';
 // 清空已加载的播放列表并重置标记（下次 openPlaylist 会重新加载）
 function resetPlaylistOpened() {
     playlistOpened = false;

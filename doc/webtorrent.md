@@ -80,6 +80,11 @@ node .src\webtorrent-mpv-hook\sync.mjs
 5. **字幕与音轨自动加载**：接收 Node 侧 `subtitle` / `audio` 消息后按当前播放媒体添加外部字幕
    （`sub-add <url> auto`）或外部音轨（`audio-add <url> auto`，语言/标题由 mpv 从文件名推断，文件不改名），
    添加后优先选中匹配 `sub_lang_tokens` 的字幕轨道（默认中文，否则交由 mpv 的 `slang`）。
+6. **WebTorrent 流禁用 demuxer 缓存 seek**：`loadfile` 时传入按文件选项
+   `demuxer-seekable-cache=no`。读取未下载分片时 HTTP 流会阻塞，看门狗（断开 + 416）
+   解除阻塞后 mpv/FFmpeg 会把当前缓存区间标记为 EOF（日志可见 `cached range ... eof=1`）；
+   启用缓存 seek 时后续拖动会被当作 in-cache seek 夹到缓存末尾或跳回开头（再被 `loop-file` 拉回 0）。
+   禁用后每次 seek 都走底层 HTTP range 请求，可正常跳到其它已下载位置。
 
 **对上游 `webtorrent.node.js`（Node 侧脚本）的补丁：**
 
@@ -117,6 +122,10 @@ node .src\webtorrent-mpv-hook\sync.mjs
   创建且阻塞在缺失 piece 上的 HTTP 响应时，断开该连接；mpv 的 curl 流会自动从当前读取位置重试
   一次请求，Node 用 416 拒绝这次重试，curl 流随即报错唤醒 demuxer 线程，排队的 seek 得以执行
   并重新请求 seek 目标位置。seek 期间 `time-pos` 等于目标位置，连续 seek（目标变化）会重新计时。
+  若 seek 目标落在阻塞分片附近（按时间线性粗估字节位置，±2 个分片）且该分片下载仍在推进
+  （`piece.missing` 持续减少，停滞 <3 秒），则先等待分片下完让读操作自然解除阻塞，不主动断开
+  （避免 416 让 FFmpeg 进入 sticky EOF，导致目标分片下好后 seek 仍失败）；分片停滞或目标在别处时
+  才断开。
 7. **浮层下载速度按内容增量滑动窗口采样**：不用 `torrent.downloadSpeed`（它来自 peer 连接
    原始字节流的滑动平均，握手、bitfield/have、request/cancel、unchoke、PEX、keep-alive 等
    协议消息都计入，种子完成后做种时仍会显示几百 B/s），改为每 500ms 采样 `torrent.downloaded`
