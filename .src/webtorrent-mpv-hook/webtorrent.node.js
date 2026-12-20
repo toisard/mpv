@@ -1,5 +1,6 @@
 import WebTorrent from 'webtorrent';
 import memoryChunkStore from 'memory-chunk-store';
+import parseTorrent from 'parse-torrent';
 import net from 'net';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,12 +42,35 @@ let currentFile;
 // 播放位置（秒）与当前文件时长（秒），每 500ms 从 mpv 读取
 let currentTimePos = 0;
 let currentDuration = 0;
+// 浮层下载速度：按实际内容进度（torrent.downloaded）在最近几秒的滑动窗口内采样。
+// 不用 torrent.downloadSpeed：它统计 peer 连接上的全部原始字节（含协议消息），
+// 完成后做种时仍会因对方的 request/have 等消息显示几百 B/s。
+let payloadDownloadSpeed = 0;
+// [{ t: 毫秒时间戳, bytes: torrent.downloaded }] 滑动窗口采样
+const payloadSpeedSamples = [];
+const PAYLOAD_SPEED_WINDOW_MS = 5000;
+let overlayWasReady = false;
 // 当前播放位置对应的下载优先级选择区间（null 表示未设置）
 let playbackSelection = null;
 // 上一轮设置的 critical 区间（用于下一轮清理）
 let lastCritical = null;
 // 已经提示过 _selections 不存在（避免刷屏）
 let warnedNoSelections = false;
+// 活动 HTTP 响应：req -> { req, file, iterator, url, rangeStart, createdAt }
+const activeReads = new Map();
+// 需要以 416 拒绝一次的重试请求（解除 seek 卡住用）
+const pendingRejects = [];
+// 当前被 HTTP 读取阻塞的 piece（保护其 critical 标记不被清理）
+const starvedPieces = new Set();
+// 当前 HTTP 读取阻塞 piece 的最高优先级选区
+let readSelection = null;
+// mpv seeking 状态轮询结果（seeking 属性在播放初始化前不可用，视为 false）
+let seekingActive = false;
+let cacheDuration = 0;
+let seekingSince = 0;
+let lastSeekingPos = NaN;
+let lastSeekAbortAt = 0;
+let seekPollBusy = false;
 // tracker 状态：已收到过 announce 响应的 tracker 地址 -> 最后响应时间
 const trackerConnected = new Map();
 // 已绑定过 update 事件的 tracker client（重建 discovery 后会换新实例）
@@ -54,6 +78,12 @@ let trackedTrackerClient = null;
 // 当前位置之后预取的 piece 数（约 30 秒）
 const PLAYBACK_PRIORITY = 10;
 const PLAYBACK_PREFETCH_PIECES = 50;
+// 当前 HTTP 读取阻塞 piece 的优先级（高于播放位置选区）
+const READ_PRIORITY = 20;
+// seek 卡住检测：轮询间隔、判定延迟、解除后的冷却时间
+const SEEK_POLL_MS = 200;
+const SEEK_UNBLOCK_DELAY_MS = 500;
+const SEEK_UNBLOCK_COOLDOWN_MS = 2000;
 const assStart = '${osd-ass-cc/0}';
 const assStop = '${osd-ass-cc/1}';
 
@@ -87,14 +117,24 @@ async function fetchTrackers() {
     return [...set];
 }
 
+// .torrent 缓存目录（options.torrent_path 未设置时用 <path>/.torrent；memory 模式不缓存）
+function torrentCacheDir() {
+    if (options.torrent_path) return options.torrent_path;
+    if (options.path !== 'memory') return path.join(options.path, '.torrent');
+    return '';
+}
+function sanitizeTorrentBase(name, fallback) {
+    const s = name == null ? '' : String(name);
+    return s.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || String(fallback || '');
+}
 // 将 .torrent 元数据缓存到 .torrent 目录
 function writeTorrentFile(torrent) {
     try {
         if (!torrent.torrentFile) return;
-        const dir = options.torrent_path || (options.path !== 'memory' ? path.join(options.path, '.torrent') : '');
+        const dir = torrentCacheDir();
         if (!dir) return;
         fs.mkdirSync(dir, { recursive: true });
-        const base = (torrent.name || torrent.infoHash || 'unknown').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || torrent.infoHash || 'unknown';
+        const base = sanitizeTorrentBase(torrent.name, '') || sanitizeTorrentBase(torrent.infoHash, 'unknown');
         const file = path.join(dir, base + '.torrent');
         fs.writeFileSync(file, torrent.torrentFile);
         log('已缓存 .torrent 文件：', file);
@@ -102,9 +142,84 @@ function writeTorrentFile(torrent) {
         log('缓存 .torrent 文件失败：' + ((e && e.message) || e));
     }
 }
+function isMagnetOrInfoHash(id) {
+    if (typeof id !== 'string') return false;
+    const s = id.trim();
+    return /^(stream-)?magnet:/i.test(s) || /^[a-f0-9]{40}$/i.test(s) || /^[a-z2-7]{32}$/i.test(s);
+}
+// 磁力 / info-hash 输入：若 .torrent 缓存里有同一 infoHash 的元数据则直接使用，
+// 不再依赖网络 peer 提供 metadata（否则无 peer 时会一直停在 0% 且无法开始播放）
+async function findCachedTorrent(torrentId) {
+    if (!isMagnetOrInfoHash(torrentId)) return null;
+    let parsedInput;
+    try {
+        parsedInput = await parseTorrent(torrentId.trim());
+    } catch (_) {
+        return null;
+    }
+    if (!parsedInput || !parsedInput.infoHash) return null;
+    // 已有完整元数据的 input 不需要查缓存
+    if (parsedInput.info || parsedInput.files) return null;
+    const dir = torrentCacheDir();
+    if (!dir) return null;
+    const wanted = String(parsedInput.infoHash).toLowerCase();
+    const candidates = [];
+    const nameGuess = sanitizeTorrentBase(parsedInput.name, '');
+    if (nameGuess) candidates.push(path.join(dir, nameGuess + '.torrent'));
+    candidates.push(path.join(dir, parsedInput.infoHash + '.torrent'));
+    try {
+        for (const entry of await fs.promises.readdir(dir)) {
+            if (/\.torrent$/i.test(entry)) candidates.push(path.join(dir, entry));
+        }
+    } catch (_) { }
+    const seen = new Set();
+    for (const file of candidates) {
+        if (seen.has(file)) continue;
+        seen.add(file);
+        let buffer;
+        try {
+            buffer = await fs.promises.readFile(file);
+        } catch (_) {
+            continue;
+        }
+        let parsed;
+        try {
+            parsed = await parseTorrent(buffer);
+        } catch (_) {
+            continue;
+        }
+        if (parsed && parsed.infoHash && parsed.files &&
+            String(parsed.infoHash).toLowerCase() === wanted) {
+            return { file, buffer, parsed, announce: parsedInput.announce || [] };
+        }
+    }
+    return null;
+}
 
 // 先用静态 trackers 立即启动播放（不等待网络），动态 tracker 列表在后台拉取后追加
 const staticTrackers = splitList(options.trackers);
+const torrentOptions = {
+    path: options.path,
+};
+if (staticTrackers.length) {
+    torrentOptions.announce = staticTrackers;
+}
+if (options.path === "memory") {
+    torrentOptions.store = memoryChunkStore;
+}
+// 磁力 / info-hash 输入优先使用本地缓存的 .torrent 元数据（无需等待网络 metadata）。
+// 注意：必须在 connectMpv() / client.add 之前 await，避免 IPC socket 连接回调先于 torrent 初始化。
+let torrentId = options.torrentId;
+const cachedTorrent = await findCachedTorrent(options.torrentId);
+if (cachedTorrent) {
+    torrentId = cachedTorrent.buffer;
+    const mergedAnnounce = [...new Set([
+        ...(torrentOptions.announce || []),
+        ...(cachedTorrent.parsed.announce || []),
+        ...cachedTorrent.announce
+    ])];
+    if (mergedAnnounce.length) torrentOptions.announce = mergedAnnounce;
+}
 connectMpv();
 const client = new WebTorrent({
     maxConns: options.maxConns,
@@ -115,16 +230,64 @@ const client = new WebTorrent({
     uploadLimit: options.uploadLimit
 });
 client.on('error', error);
-const torrentOptions = {
-    path: options.path,
-};
-if (staticTrackers.length) {
-    torrentOptions.announce = staticTrackers;
+const torrent = client.add(torrentId, torrentOptions);
+if (cachedTorrent) {
+    log('使用缓存的 .torrent 元数据：', cachedTorrent.file);
 }
-if (options.path === "memory") {
-    torrentOptions.store = memoryChunkStore;
+// 禁用 webtorrent 的 “被 choke 5 秒即断连” 启发式（lib/torrent.js onChokeTimeout）：
+// 该判断用 _numQueued（待连接排队 peer 数）与 _numConns - numPeers 比较；
+// 合并大量 tracker（.torrent 缓存已含上百个）+ DHT/PEX 后 _numQueued 长期数百，
+// 而已连接数只有十几，条件恒成立。公共 swarm 中 peer 初始 choke 后通常要等
+// 10s+ 的 rechoke 轮转才可能 unchoke，5 秒到期就断开导致节点数锯齿状跳动
+// （如 16~22 来回跳）并反复丢弃即将上传的节点、下载速度随之抖动。
+// 这里让该条件不成立；连接槽占满时改由 pruneChokedWires() 温和清理长时间被 choke 的连接。
+try {
+    Object.defineProperty(torrent, '_numQueued', {
+        configurable: true,
+        get: () => -Infinity,
+    });
 }
-const torrent = client.add(options.torrentId, torrentOptions);
+catch (e) {
+    log('禁用 choke 超时断连失败：' + ((e && e.message) || e));
+}
+// 记录每条连接持续被 choke 的起始时间（连接槽紧张时用于清理）
+const chokedSince = new WeakMap();
+torrent.on('wire', (wire) => {
+    if (wire.type === 'webSeed') return;
+    if (wire.peerChoking) chokedSince.set(wire, Date.now());
+    wire.on('choke', () => {
+        if (!chokedSince.has(wire)) chokedSince.set(wire, Date.now());
+    });
+    wire.on('unchoke', () => {
+        chokedSince.delete(wire);
+    });
+    wire.on('close', () => {
+        chokedSince.delete(wire);
+    });
+});
+const PRUNE_CHOKED_AFTER_MS = 45000;
+const PRUNE_INTERVAL_MS = 5000;
+function pruneChokedWires() {
+    if (!torrent.ready || torrent.destroyed) return;
+    const maxConns = Number(client.maxConns) || 55;
+    const active = (torrent._numConns || 0) + (torrent._numPending || 0);
+    if (active < maxConns) return;
+    if (!torrent._queue || torrent._queue.length === 0) return;
+    const now = Date.now();
+    const candidates = torrent.wires
+        .filter(wire => wire.type !== 'webSeed' && wire.peerChoking && wire.amInterested &&
+            chokedSince.has(wire) && now - chokedSince.get(wire) >= PRUNE_CHOKED_AFTER_MS)
+        .sort((a, b) => chokedSince.get(a) - chokedSince.get(b));
+    for (const wire of candidates.slice(0, 2)) {
+        chokedSince.delete(wire);
+        try {
+            log('清理长时间被 choke 的节点：', wire.remoteAddress || wire._debugId || '');
+            wire.destroy();
+        }
+        catch (_) { }
+    }
+}
+setInterval(pruneChokedWires, PRUNE_INTERVAL_MS);
 // 后台拉取 tracker 列表并追加到当前 torrent（不阻塞启动）
 void (async () => {
     try {
@@ -183,15 +346,30 @@ if (typeof _origStartDiscovery === 'function') {
         return ret;
     };
 }
-let server = client.createServer();
-server.server.on('error', serverError);
+function createServer() {
+    const s = client.createServer();
+    s.server.on('error', serverError);
+    // 拦截 onRequest：对解除阻塞时的重试请求返回 416，让 mpv 的 curl 流立即进入
+    // 出错状态并唤醒阻塞在读取上的 demuxer 线程，去执行已排队的 seek
+    const origOnRequest = s.onRequest;
+    if (typeof origOnRequest === 'function') {
+        s.onRequest = function (req, cb) {
+            if (consumePendingReject(req)) {
+                cb({ status: 416, headers: { 'Content-Type': 'text/plain' }, body: '' });
+                return;
+            }
+            return origOnRequest.call(this, req, cb);
+        };
+    }
+    return s;
+}
+let server = createServer();
 server.listen(options.port);
 function serverError(err) {
     if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
         server.destroy();
         client._server = undefined;
-        server = client.createServer();
-        server.server.on('error', serverError);
+        server = createServer();
         server.listen(0);
         return;
     }
@@ -207,6 +385,7 @@ function connectMpv() {
         setInterval(updateCurrentFile, 500);
         setInterval(sendOverlay, 500);
         setInterval(updatePlaybackSelection, 500);
+        setInterval(pollSeekState, SEEK_POLL_MS);
         if (torrent.ready) {
             startPlayback();
         }
@@ -242,7 +421,10 @@ function getCurrentPlaybackFile() {
 function resortSelections() {
     const list = torrent._selections;
     const items = list?._items;
-    if (!items || !playbackSelection || !items.includes(playbackSelection)) return;
+    if (!items) return;
+    const hasPlayback = playbackSelection && items.includes(playbackSelection);
+    const hasRead = readSelection && items.includes(readSelection);
+    if (!hasPlayback && !hasRead) return;
     list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
 }
 function updatePlaybackSelection() {
@@ -291,9 +473,12 @@ function updatePlaybackSelection() {
     }
     try {
         list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-        // 清理上一轮的 critical 标记（webtorrent 的 critical() 只增不清）
+        // 清理上一轮的 critical 标记（webtorrent 的 critical() 只增不清）；
+        // 保留当前 HTTP 读取阻塞 piece 的 critical 标记（FileIterator 也在等它）
         if (Array.isArray(torrent._critical) && lastCritical) {
-            for (let k = lastCritical.from; k <= lastCritical.to; k++) torrent._critical[k] = false;
+            for (let k = lastCritical.from; k <= lastCritical.to; k++) {
+                if (!starvedPieces.has(k)) torrent._critical[k] = false;
+            }
         }
         const criticalTo = Math.min(to, from + 2);
         torrent.critical(from, criticalTo);
@@ -310,7 +495,9 @@ function clearPlaybackSelection() {
     const item = playbackSelection;
     playbackSelection = null;
     if (Array.isArray(torrent._critical) && lastCritical) {
-        for (let k = lastCritical.from; k <= lastCritical.to; k++) torrent._critical[k] = false;
+        for (let k = lastCritical.from; k <= lastCritical.to; k++) {
+            if (!starvedPieces.has(k)) torrent._critical[k] = false;
+        }
         lastCritical = null;
     }
     try {
@@ -328,8 +515,187 @@ function stopPlaybackSelection() {
     currentTimePos = 0;
     currentDuration = 0;
 }
+function parseRangeStart(header) {
+    if (!header) return 0;
+    const m = /bytes=(\d+)-/.exec(String(header));
+    return m ? Number(m[1]) : 0;
+}
+// 记录每个 HTTP 响应对应的 FileIterator，用于判断它是否阻塞在缺失 piece 上
+function bindFileStreamTracking() {
+    for (const file of torrent.files || []) {
+        if (file.__wtTracked) continue;
+        file.__wtTracked = true;
+        file.on('iterator', ({ iterator, req }) => {
+            if (!req || !iterator) return;
+            const rec = {
+                req,
+                file,
+                iterator,
+                url: req.url,
+                rangeStart: parseRangeStart(req.headers?.range),
+                createdAt: Date.now()
+            };
+            activeReads.set(req, rec);
+            const cleanup = () => {
+                if (activeReads.get(req) === rec) activeReads.delete(req);
+            };
+            if (req.socket) req.socket.once('close', cleanup);
+        });
+    }
+}
+// FileIterator 阻塞等待的 piece 索引（非 FileIterator 或未阻塞返回 -1）
+function getBlockedPiece(iterator) {
+    if (!iterator || iterator.destroyed) return -1;
+    if (typeof iterator._piece !== 'number' || typeof iterator._pieceLength !== 'number') return -1;
+    if (iterator._missing <= 0) return -1;
+    const current = iterator._piece - 1;
+    if (current < iterator._startPiece || current > iterator._endPiece) return -1;
+    if (!torrent.bitfield || torrent.bitfield.get(current)) return -1;
+    return current;
+}
+function getStarvedReads(file) {
+    const out = [];
+    for (const [req, rec] of activeReads) {
+        const socket = req.socket;
+        if (!socket || socket.destroyed || (rec.iterator && rec.iterator.destroyed)) {
+            activeReads.delete(req);
+            continue;
+        }
+        if (file && rec.file !== file) continue;
+        const piece = getBlockedPiece(rec.iterator);
+        if (piece >= 0) out.push({ rec, piece });
+    }
+    out.sort((a, b) => a.piece - b.piece);
+    return out;
+}
+// 用最高优先级单独选中阻塞读取的 piece，避免 rarest 策略把它排在其它缺失 piece 后面
+function updateReadSelection() {
+    if (!torrent.ready || torrent.destroyed) return;
+    const file = getCurrentPlaybackFile();
+    const starved = getStarvedReads(file);
+    starvedPieces.clear();
+    for (const s of starved) starvedPieces.add(s.piece);
+    const blocked = starved.length ? starved[0].piece : -1;
+    const list = torrent._selections;
+    const items = list?._items;
+    if (!items) return;
+    let item = readSelection;
+    if (item && !items.includes(item)) item = null;
+    if (blocked < 0) {
+        if (item) {
+            const i = items.indexOf(item);
+            if (i >= 0) items.splice(i, 1);
+            readSelection = null;
+            torrent._updateSelections();
+        }
+        readSelection = null;
+        return;
+    }
+    if (item && item.from === blocked && item.to === blocked) return;
+    if (item) {
+        item.from = blocked;
+        item.to = blocked;
+        item.offset = 0;
+    }
+    else {
+        item = { from: blocked, to: blocked, offset: 0, priority: READ_PRIORITY, notify: null, isStreamSelection: false };
+        items.push(item);
+    }
+    readSelection = item;
+    try {
+        list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        torrent._updateSelections();
+    }
+    catch (_) { }
+}
+function consumePendingReject(req) {
+    if (!pendingRejects.length) return false;
+    const now = Date.now();
+    for (let i = pendingRejects.length - 1; i >= 0; i--) {
+        if (pendingRejects[i].expires < now) pendingRejects.splice(i, 1);
+    }
+    if (!pendingRejects.length) return false;
+    const start = parseRangeStart(req.headers?.range);
+    for (let i = 0; i < pendingRejects.length; i++) {
+        const r = pendingRejects[i];
+        if (r.url === req.url && start >= r.min && start <= r.max) {
+            pendingRejects.splice(i, 1);
+            return true;
+        }
+    }
+    return false;
+}
+// seek 卡住时解除阻塞：
+// mpv 的 demuxer 线程阻塞在 HTTP 流读取上时无法执行已排队的 seek。断开该响应连接后，
+// mpv 的 curl 流会自动从当前读取位置重试一次请求；用 416 拒绝这次重试，curl 流随即
+// 进入出错状态并唤醒 demuxer 线程，排队的 seek 得以执行（新请求发往 seek 目标）。
+function abortStarvedRead(rec, piece) {
+    const blockedRel = Math.max(0, piece * torrent.pieceLength - rec.file.offset);
+    const min = rec.rangeStart;
+    const max = Math.max(min, blockedRel);
+    pendingRejects.push({ url: rec.url, min, max, expires: Date.now() + 3000 });
+    activeReads.delete(rec.req);
+    try {
+        rec.req.socket?.destroy();
+    }
+    catch (_) { }
+}
+function checkSeekWatchdog() {
+    const now = Date.now();
+    if (!seekingActive || !seekingSince) return;
+    if (now - seekingSince < SEEK_UNBLOCK_DELAY_MS) return;
+    if (now - lastSeekAbortAt < SEEK_UNBLOCK_COOLDOWN_MS) return;
+    // demuxer 缓存非空时多半是缓存内 seek（会自行完成），不干预
+    if (cacheDuration > 0.5) return;
+    const file = getCurrentPlaybackFile();
+    if (!file) return;
+    // 只处理 seek 之前就存在、且阻塞在缺失 piece 上的响应；seek 发起后新建的请求不动
+    const starved = getStarvedReads(file).filter(({ rec }) => rec.createdAt < seekingSince);
+    if (!starved.length) return;
+    for (const { rec, piece } of starved) abortStarvedRead(rec, piece);
+    lastSeekAbortAt = now;
+    log('seek 等待数据阻塞，已断开阻塞的 HTTP 读取');
+}
+function pollSeekState() {
+    if (exiting || !jsonIpc) return;
+    if (!seekPollBusy) {
+        seekPollBusy = true;
+        void (async () => {
+            try {
+                const [seekRes, cacheRes, posRes] = await Promise.all([
+                    jsonIpc.command('get_property', 'seeking'),
+                    jsonIpc.command('get_property', 'demuxer-cache-duration'),
+                    jsonIpc.command('get_property', 'time-pos')
+                ]);
+                seekingActive = !!(seekRes && seekRes.data === true);
+                const cd = Number(cacheRes && cacheRes.data);
+                cacheDuration = Number.isFinite(cd) ? cd : 0;
+                const tpRaw = Number(posRes && posRes.data);
+                const tp = Number.isFinite(tpRaw) ? tpRaw : NaN;
+                if (seekingActive) {
+                    // seeking 期间 time-pos 等于 seek 目标；目标变化说明又发起了新的 seek，重新计时
+                    const newTarget = Number.isFinite(tp) && Number.isFinite(lastSeekingPos) &&
+                        Math.abs(tp - lastSeekingPos) > 0.5;
+                    if (!seekingSince || newTarget) seekingSince = Date.now();
+                    lastSeekingPos = tp;
+                }
+                else {
+                    seekingSince = 0;
+                    lastSeekingPos = NaN;
+                }
+            }
+            catch (_) { }
+            finally {
+                seekPollBusy = false;
+            }
+        })();
+    }
+    updateReadSelection();
+    checkSeekWatchdog();
+}
 function startPlayback() {
     log('已就绪，开始播放');
+    bindFileStreamTracking();
     const port = (server?.server?.address()).port;
     const fileUrl = (file) => `http://localhost:${port}/webtorrent/${torrent.infoHash}/${file.path.replace(/\\/g, '/').split('/').map(encodeURI).join('/')}`;
     // 字幕扩展名（与 mpv 的 sub-auto-exts 默认值一致）
@@ -397,11 +763,41 @@ function sendOverlay() {
     const raw = (text) => assStop + text.replace(/\$/g, '$$$$') + assStart;
     const bar = buildProgressBar(torrent.pieces);
     const progress = Math.floor(Math.max(Math.min(torrent.progress, 1), 0) * 1000) / 10;
-    const downloaded = formatNumber(torrent.downloaded, 'B', 2);
+    const downloadedBytes = torrent.downloaded || 0;
+    const now = Date.now();
+    if (!torrent.ready || !overlayWasReady) {
+        // 元数据/本地缓存校验阶段 bitfield 逐步置位不是网络下载，重置基线
+        overlayWasReady = !!(torrent.ready);
+        payloadDownloadSpeed = 0;
+        payloadSpeedSamples.length = 0;
+        payloadSpeedSamples.push({ t: now, bytes: downloadedBytes });
+    }
+    else if (torrent.done || (torrent.length > 0 && downloadedBytes >= torrent.length)) {
+        payloadDownloadSpeed = 0;
+        payloadSpeedSamples.length = 0;
+        payloadSpeedSamples.push({ t: now, bytes: downloadedBytes });
+    }
+    else {
+        payloadSpeedSamples.push({ t: now, bytes: downloadedBytes });
+        while (payloadSpeedSamples.length > 2 &&
+            now - payloadSpeedSamples[0].t > PAYLOAD_SPEED_WINDOW_MS) {
+            payloadSpeedSamples.shift();
+        }
+        const first = payloadSpeedSamples[0];
+        const dt = (now - first.t) / 1000;
+        if (dt > 0.1) {
+            // 用窗口平均值而非 500ms 瞬时增量：块到达是突发的，瞬时值会在 0 和峰值间跳动
+            payloadDownloadSpeed = Math.max(0, downloadedBytes - first.bytes) / dt;
+        }
+    }
+    const downloaded = formatNumber(downloadedBytes, 'B', 2);
     const uploaded = formatNumber(torrent.uploaded, 'B', 2);
     const size = formatNumber(torrent.length, 'B', 2);
-    const timeRemaining = Number.isFinite(torrent.timeRemaining) && torrent.timeRemaining > 0 ? formatDuration(torrent.timeRemaining) : '';
-    const download = formatNumber(torrent.downloadSpeed, 'B', 2) + '/s';
+    const remainingMs = !torrent.done && payloadDownloadSpeed > 0 && torrent.length > downloadedBytes
+        ? ((torrent.length - downloadedBytes) / payloadDownloadSpeed) * 1000
+        : 0;
+    const timeRemaining = Number.isFinite(remainingMs) && remainingMs > 0 ? formatDuration(remainingMs) : '';
+    const download = formatNumber(payloadDownloadSpeed, 'B', 2) + '/s';
     const upload = formatNumber(torrent.uploadSpeed, 'B', 2) + '/s';
     const ratio = torrent.uploaded / torrent.downloaded;
     const trackerStats = getTrackerStats();

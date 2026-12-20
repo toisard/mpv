@@ -85,6 +85,9 @@ node .src\webtorrent-mpv-hook\sync.mjs
 
 1. **`.torrent` 缓存**：`torrent.on('metadata')` 时把 `torrent.torrentFile` 写到
    `options.torrent_path`（默认 `portable_config/cache/.torrent/<名称>.torrent`）。
+   再次用磁力链接 / info-hash 打开同一 infoHash 时，启动前会在该目录按 infoHash 查找并直接
+   载入缓存的 `.torrent` 元数据（不再依赖网络 peer 提供 metadata，避免无 peer 时一直显示 0%
+   且无法播放）；缓存缺失或不匹配时仍按原流程从网络获取元数据。
 2. **tracker 注入**：启动时先用静态 `options.trackers` 立即 `client.add(..., { announce })` 启动，
    同时后台拉取 `options.tracker_lists` 的 tracker 列表，合并去重后更新 `torrent.announce`
    并重建 `torrent.discovery`（不阻塞启动；拉取失败不影响已有静态列表）。
@@ -104,7 +107,29 @@ node .src\webtorrent-mpv-hook\sync.mjs
   选区直接插入 `torrent._selections._items`（绕过 `torrent.select` 的 `concatenate` 合并）；
   由于 webtorrent 的 `trySelectWire` → `shufflePriority` 会把所有非零优先级选区作为一组轮换（swap），
   会在 `download`/`verified` 事件及 `_updateWire` 包装中重新按优先级排序，确保选区始终排在最前；
-  每轮重新设置 `critical` 时会清除上一轮的 `_critical` 标记。
+  每轮重新设置 `critical` 时会清除上一轮的 `_critical` 标记（当前 HTTP 读取阻塞的 piece 除外）。
+  另外会以更高优先级（`READ_PRIORITY=20`）单独选中 HTTP 响应当前阻塞等待的缺失 piece，
+  避免被 rarest-first 策略排在其它缺失 piece 后面。
+6. **seek 卡住解除**：mpv 的 demuxer 线程阻塞在 HTTP 响应读取上（等待缺失 piece）时无法执行
+  已排队的 seek，表现为 `seeking` 一直为 yes、`demuxer-cache-duration=0`（本地播放器读文件不会
+  阻塞，所以直接打开缓存文件能 seek）。Node 侧每 200ms 读取 mpv 的 `seeking` /
+  `demuxer-cache-duration` / `time-pos`：当 seeking 持续 ≥500ms 且缓存为空、同时存在 seek 之前
+  创建且阻塞在缺失 piece 上的 HTTP 响应时，断开该连接；mpv 的 curl 流会自动从当前读取位置重试
+  一次请求，Node 用 416 拒绝这次重试，curl 流随即报错唤醒 demuxer 线程，排队的 seek 得以执行
+  并重新请求 seek 目标位置。seek 期间 `time-pos` 等于目标位置，连续 seek（目标变化）会重新计时。
+7. **浮层下载速度按内容增量滑动窗口采样**：不用 `torrent.downloadSpeed`（它来自 peer 连接
+   原始字节流的滑动平均，握手、bitfield/have、request/cancel、unchoke、PEX、keep-alive 等
+   协议消息都计入，种子完成后做种时仍会显示几百 B/s），改为每 500ms 采样 `torrent.downloaded`
+   （只统计实际内容字节），用最近 5 秒滑动窗口内的平均增量计算速度（块到达是突发的，500ms
+   瞬时值会在 0 与峰值之间跳动并导致剩余时间乱跳）；`torrent.ready` 之前的本地校验或元数据
+   阶段不计入，`torrent.done` / 已下载量达到总大小时强制归零。剩余时间同样用该速度计算
+   （速度为 0 或已完成时留空）。
+8. **禁用 5 秒 choke 断连启发式**：webtorrent 的 `onChokeTimeout` 会断开被 choke 超过 5 秒
+   且仍感兴趣的连接（条件是 `_numQueued > 2 * (_numConns - numPeers)`）；合并大量 tracker
+   （缓存 `.torrent` 已含上百个）+ DHT/PEX 的公共 swarm 里排队 peer 数长期数百，条件恒成立，
+   导致节点数锯齿状跳动（如 16~22 来回跳）并反复丢弃即将上传的节点、下载速度抖动。
+   现将 `torrent._numQueued` 恒定为 `-Infinity` 使该条件不成立，并在连接槽占满且队列非空时
+   每 5 秒清理一次持续被 choke 超过 45 秒的节点（`pruneChokedWires()`）。
 
 源码已完全独立在 `.src/webtorrent-mpv-hook/`（不再依赖上游 `webtorrent-mpv-hook` 的
 `build/` 文件）；升级 webtorrent 等依赖时只需更新 `node/node_modules` 里的 npm 包。
