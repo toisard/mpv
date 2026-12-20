@@ -3,6 +3,7 @@
 !.gitignore
 
 !/README.md
+!/LICENSE
 
 !portable_config/fonts.conf
 !portable_config/mpv.conf
