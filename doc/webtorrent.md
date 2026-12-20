@@ -150,6 +150,11 @@ node .src\webtorrent-mpv-hook\sync.mjs
 - `applySubs()` 的中文字幕选中改为 debounce（多条字幕同时到达时只调度一次）。
 - `onIdleActiveChange` 的 idle 重播加去抖（`idleOpenTimer`）并用 `playlistOpened` 标记防止重复 `loadfile` 追加；
   `runHook` / `onWebTorrentExit` 时重置；idle 重播本身保留（上游行为）。
+- **播放中切换到新的种子/磁力链接**：已有实例运行时再次触发 `on_load`（拖入 `.torrent`、
+  拖入或 `Ctrl+v` 磁力链接、`loadfile`）不再抛「只允许一个实例」错误，而是先清理旧实例的
+  消息/事件注册并中止旧 Node 子进程（`mp.abort_async_command`，Windows 下终止进程），
+  待其退出回调后自动启动新目标；重复加载同一目标也会重启实例。切换期间 mpv 停留在
+  `null://`，不会让旧播放列表的 idle 重播把旧视频重新加载回来。
 
 ## 配置（`portable_config/script-opts/webtorrent.conf`）
 

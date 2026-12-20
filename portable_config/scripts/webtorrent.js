@@ -11,6 +11,10 @@ var __assign = (this && this.__assign) || function () {
     return __assign.apply(this, arguments);
 };
 var webTorrentRunning = false;
+// 当前 Node 子进程句柄（mp.command_native_async 返回值，用于中止旧实例）
+var subprocessAbort = null;
+// 切换目标：旧实例退出后要启动的新 URL（null 表示无待切换目标）
+var pendingUrl = null;
 var active = false;
 var initialyActive = false;
 var overlayText = '';
@@ -327,10 +331,51 @@ function onLoadHook() {
 }
 function runHook(url) {
     mp.msg.info('正在运行 WebTorrent 钩子');
+    // 只在 on_load 钩子内设置 stream-open-filename（其他时机设置无效）
     mp.set_property('stream-open-filename', 'null://');
     if (webTorrentRunning) {
-        throw new Error('WebTorrent 已在运行，只允许一个实例。');
+        // 已有实例（例如播放 A 时拖入磁力链接 B）：停止旧实例后切换到新目标。
+        // 旧实例退出回调 onWebTorrentExit 会启动 pendingUrl。
+        if (pendingUrl === null) {
+            mp.msg.info('正在停止当前 WebTorrent 实例以切换目标');
+        }
+        pendingUrl = url;
+        teardownInstance();
+        if (subprocessAbort) {
+            var handle = subprocessAbort;
+            subprocessAbort = null;
+            mp.abort_async_command(handle);
+        }
+        return;
     }
+    startInstance(url);
+}
+function teardownInstance() {
+    overlayText = '';
+    filesText = '';
+    clearOverlay();
+    if (chineseSubTimer) {
+        clearTimeout(chineseSubTimer);
+        chineseSubTimer = null;
+    }
+    mp.unregister_script_message('osd-data');
+    mp.unregister_script_message('files-data');
+    mp.unregister_script_message('playlist');
+    mp.unregister_script_message('info');
+    mp.unregister_script_message('subtitle');
+    mp.unregister_script_message('audio');
+    subsByMedia = {};
+    subsAdded = {};
+    audiosByMedia = {};
+    audiosAdded = {};
+    cancelIdleTimer();
+    playlistOpened = false;
+    playlist = [];
+    mp.unregister_event(onFileLoaded);
+    mp.unobserve_property(onIdleActiveChange);
+    mp.remove_key_binding('toggle-info');
+}
+function startInstance(url) {
     var socketName = getSocketName();
     var scriptPath = getNodeScriptPath();
     webTorrentRunning = true;
@@ -355,7 +400,7 @@ function runHook(url) {
     mp.register_event('file-loaded', onFileLoaded);
     mp.observe_property('idle-active', 'bool', onIdleActiveChange);
     var args = __assign({ torrentId: url, socketName: socketName }, options);
-    mp.command_native_async({
+    subprocessAbort = mp.command_native_async({
         name: 'subprocess',
         args: [options.node_path, scriptPath, JSON.stringify(args)],
         playback_only: false,
@@ -425,10 +470,17 @@ function getNodeScriptPath() {
     }
 }
 function onWebTorrentExit(success, _result) {
+    var nextUrl = pendingUrl;
+    pendingUrl = null;
+    subprocessAbort = null;
     webTorrentRunning = false;
-    overlayText = '';
-    filesText = '';
-    clearOverlay();
+    teardownInstance();
+    if (nextUrl !== null) {
+        // 主动停止旧实例以切换目标：不记录失败，直接启动新实例
+        mp.msg.info('旧 WebTorrent 实例已停止，正在启动新实例');
+        startInstance(nextUrl);
+        return;
+    }
     var result = _result || {};
     if (!success) {
         mp.msg.error('WebTorrent 启动失败');
@@ -439,21 +491,5 @@ function onWebTorrentExit(success, _result) {
     else if (result.status) {
         mp.msg.error('WebTorrent 运行出错并退出（状态码 ' + result.status + '）');
     }
-    mp.unregister_script_message('osd-data');
-    mp.unregister_script_message('files-data');
-    mp.unregister_script_message('playlist');
-    mp.unregister_script_message('info');
-    mp.unregister_script_message('subtitle');
-    mp.unregister_script_message('audio');
-    subsByMedia = {};
-    subsAdded = {};
-    audiosByMedia = {};
-    audiosAdded = {};
-    cancelIdleTimer();
-    playlistOpened = false;
-    playlist = [];
-    mp.unregister_event(onFileLoaded);
-    mp.unobserve_property(onIdleActiveChange);
-    mp.remove_key_binding('toggle-info');
 }
 mp.add_hook('on_load', 50, onLoadHook);
