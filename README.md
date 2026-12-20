@@ -28,13 +28,14 @@ mpv/
 │  ├─ plugins/openfile-dialog.exe   # 系统文件对话框 helper（本地构建产物，不入库）
 │  ├─ script-opts/thumbpreview.conf # 缩略图插件配置
 │  ├─ script-opts/audioviz.conf     # 音频可视化插件配置
-│  ├─ scripts/                      # Lua 脚本
+│  ├─ scripts/                      # Lua / JS 脚本（含 webtorrent.js）
 │  ├─ vs/                           # VapourSynth 插帧脚本（不入库）
 │  ├─ shaders/                      # 370 个 GLSL 着色器 + 每目录说明文档
 │  └─ fonts/  cache/  logs/  screenshots/
+├─ node/                            # 便携 Node.js 运行时与 webtorrent-mpv-hook（不入库）
 ├─ vapoursynth/                     # VapourSynth 独立运行时（不入库）
 ├─ installer/                       # 安装 / 注册 / 更新脚本
-├─ doc/                             # 文档（VapourSynth、mpv 手册中文版、thumbpreview/audioviz/openfile 插件说明）
+├─ doc/                             # 文档（VapourSynth、mpv 手册中文版、thumbpreview/audioviz/openfile 插件说明、webtorrent）
 ├─ .src/cplugin/thumbpreview/        # 缩略图 C 插件源码（入库）
 ├─ .src/cplugin/audioviz/            # 音频可视化 C 插件源码（入库）
 ├─ .src/cplugin/openfile/            # 文件对话框 C 插件源码（入库）
@@ -50,10 +51,10 @@ mpv/
 |---|---|
 | 主配置 | `portable_config/{mpv,input,menu,obs,watch,screenshot,fonts}.conf` |
 | 插件配置 | `portable_config/script-opts/thumbpreview.conf`、`portable_config/script-opts/audioviz.conf` |
-| 脚本 | `portable_config/scripts/*.lua` |
-| 脚本配置 | `portable_config/script-opts/filesorting.conf`、`portable_config/script-opts/progressbar.conf` |
+| 脚本 | `portable_config/scripts/*.lua`、`portable_config/scripts/webtorrent.js` |
+| 脚本配置 | `portable_config/script-opts/filesorting.conf`、`portable_config/script-opts/progressbar.conf`、`portable_config/script-opts/webtorrent.conf` |
 | 着色器文档 | `portable_config/shaders/README.md`、`portable_config/shaders/*/README.md` |
-| 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/audioviz.md`、`doc/openfile.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
+| 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/audioviz.md`、`doc/openfile.md`、`doc/webtorrent.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
 | 安装脚本 | `installer/install-vapoursynth.ps1`、`installer/uninstall-vapoursynth.ps1` |
 | 插件源码 | `.src/cplugin/thumbpreview/`、`.src/cplugin/audioviz/`、`.src/cplugin/openfile/` 下的源码/Makefile/mpv/client.h |
 
@@ -102,6 +103,7 @@ mpv/
 | `Alt+e` | 音频输出共享/独占切换 |
 | `Ctrl+o` | 打开文件（系统文件对话框，可多选） |
 | `Alt+s` / `Alt+a` | 添加字幕 / 添加音轨（系统文件对话框） |
+| `p` | 切换 WebTorrent 信息/进度浮层 |
 | `Ctrl+q` | 退出并保存播放进度 |
 
 
@@ -153,7 +155,8 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 | `test.lua` | 脚本模板（`F1` 触发，当前为空实现） |
 | `audio-exclusive.lua` | 运行时切换音频输出共享/独占（`script-message-to audio_exclusive audio-exclusive-toggle`） |
 | `filesorting.lua` | 按目录排序播放：直接打开目录或 `sort:<目录>`、`sort-name:`、`sort-created:`（创建时间）、`sort-modified:`（修改时间）、`sort-size:`（默认按名称，`enabled` / `always_sort` / `default_sort` 等配置见 `script-opts/filesorting.conf`） |
-| `progressbar.lua` | 窗口底部全宽播放进度条（已播放蓝色、未播放白色），仅在界面自动隐藏后显示；配置见 `script-opts/progressbar.conf` |
+| `progressbar.lua` | 窗口底部全宽播放进度条（已播放蓝色、未播放白色），播放期间一直显示；配置见 `script-opts/progressbar.conf` |
+| `webtorrent.js` | 磁力链接 / info-hash / `.torrent` 流式播放（webtorrent-mpv-hook，便携 Node 在 `node/`，说明见 `doc/webtorrent.md`） |
 
 ### 音频可视化
 
@@ -168,6 +171,15 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 helper 进程避免 mpv 的 UTF-8 代码页导致 `desktop.ini` 中 GBK 本地化文件夹名乱码。
 初始目录为当前用户的 Videos 目录（不记忆上次位置）。快捷键 `Ctrl+o`（打开）、
 `Alt+s`（字幕）、`Alt+a`（音轨），详细说明见 [`doc/openfile.md`](doc/openfile.md)。
+
+### WebTorrent 流式播放
+
+由 `portable_config/scripts/webtorrent.js`（webtorrent-mpv-hook 构建产物，已做便携补丁）实现：
+`mpv <magnet链接|info-hash|.torrent>` 即可流式播放，`p` 切换信息浮层。
+便携 Node.js 位于 `node/`；`.torrent` 缓存到 `portable_config/cache/.torrent/`，
+tracker 可在 `script-opts/webtorrent.conf` 配置（默认含 ngosang/trackerslist 与
+XIU2/TrackersListCollection 列表）。种子内与视频同名的字幕（下载完整后）会自动加载，
+多语言全加载、中文优先。详细部署见 [`doc/webtorrent.md`](doc/webtorrent.md)。
 
 ---
 

@@ -14,10 +14,13 @@
 !portable_config/watch.conf
 
 !portable_config/scripts/*.lua
+!portable_config/scripts/webtorrent.js
+!portable_config/webtorrent/webtorrent.node.js
 !portable_config/script-opts/thumbpreview.conf
 !portable_config/script-opts/audioviz.conf
 !portable_config/script-opts/filesorting.conf
 !portable_config/script-opts/progressbar.conf
+!portable_config/script-opts/webtorrent.conf
 
 # 着色器只跟踪说明文档，.glsl 本体不入库
 !portable_config/shaders/README.md
@@ -27,6 +30,7 @@
 !doc/thumbpreview.md
 !doc/audioviz.md
 !doc/openfile.md
+!doc/webtorrent.md
 !doc/mpv-manual-stable.md
 !doc/mpv-manual-zh.md
 !doc/mpv-manual/
