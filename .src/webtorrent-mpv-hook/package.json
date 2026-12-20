@@ -1,0 +1,13 @@
+{
+  "name": "webtorrent-mpv-hook",
+  "version": "1.4.7-local",
+  "description": "Adds a hook that allows mpv to stream torrents (local fork of mrxdst/webtorrent-mpv-hook)",
+  "license": "Unlicense",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "convert-units": "~2.3.4",
+    "mpv-json-ipc": "~1.0.1",
+    "webtorrent": "3.0.21"
+  }
+}

@@ -15,7 +15,6 @@
 
 !portable_config/scripts/*.lua
 !portable_config/scripts/webtorrent.js
-!portable_config/webtorrent/webtorrent.node.js
 !portable_config/script-opts/thumbpreview.conf
 !portable_config/script-opts/audioviz.conf
 !portable_config/script-opts/filesorting.conf
@@ -52,6 +51,12 @@
 !/.src/cplugin/openfile/dialog.h
 !/.src/cplugin/openfile/Makefile
 !/.src/cplugin/openfile/mpv/client.h
+
+# webtorrent-mpv-hook 本地独立源码（不再依赖 node_modules/webtorrent-mpv-hook/build 上游文件）
+!/.src/webtorrent-mpv-hook/webtorrent.js
+!/.src/webtorrent-mpv-hook/webtorrent.node.js
+!/.src/webtorrent-mpv-hook/package.json
+!/.src/webtorrent-mpv-hook/sync.mjs
 
 # 本地参考与备份目录，不入库
 /.refs/

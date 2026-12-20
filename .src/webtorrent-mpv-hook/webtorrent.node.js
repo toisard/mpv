@@ -9,7 +9,15 @@ process.title = 'webtorrent-mpv-hook';
 process.on('SIGINT', exit);
 process.on('SIGTERM', exit);
 process.on('uncaughtException', error);
-process.on('unhandledRejection', error);
+// 注意：bittorrent-tracker 的 http-tracker 在响应体读完后会调用 controller.abort()，
+// Node 原生 fetch（undici）+ gzip 响应会在内部 pipeline 完成时产生一个未处理的 AbortError；
+// 这不是真正的错误，忽略它，否则进程会被下面的 unhandledRejection 处理退出
+process.on('unhandledRejection', (reason) => {
+    if (reason && reason.name === 'AbortError') {
+        return;
+    }
+    error(reason);
+});
 const options = JSON.parse(process.argv[2] ?? '{}');
 if (process.platform === 'win32' && !options.socketName.startsWith("\\\\.\\pipe\\")) {
     options.socketName = "\\\\.\\pipe\\" + options.socketName;
@@ -35,6 +43,14 @@ let currentTimePos = 0;
 let currentDuration = 0;
 // 当前播放位置对应的下载优先级选择区间（null 表示未设置）
 let playbackSelection = null;
+// 上一轮设置的 critical 区间（用于下一轮清理）
+let lastCritical = null;
+// 已经提示过 _selections 不存在（避免刷屏）
+let warnedNoSelections = false;
+// tracker 状态：已收到过 announce 响应的 tracker 地址 -> 最后响应时间
+const trackerConnected = new Map();
+// 已绑定过 update 事件的 tracker client（重建 discovery 后会换新实例）
+let trackedTrackerClient = null;
 // 当前位置之后预取的 piece 数（约 30 秒）
 const PLAYBACK_PRIORITY = 10;
 const PLAYBACK_PREFETCH_PIECES = 50;
@@ -87,7 +103,8 @@ function writeTorrentFile(torrent) {
     }
 }
 
-const extraTrackers = await fetchTrackers();
+// 先用静态 trackers 立即启动播放（不等待网络），动态 tracker 列表在后台拉取后追加
+const staticTrackers = splitList(options.trackers);
 connectMpv();
 const client = new WebTorrent({
     maxConns: options.maxConns,
@@ -101,13 +118,42 @@ client.on('error', error);
 const torrentOptions = {
     path: options.path,
 };
-if (extraTrackers.length) {
-    torrentOptions.announce = extraTrackers;
+if (staticTrackers.length) {
+    torrentOptions.announce = staticTrackers;
 }
 if (options.path === "memory") {
     torrentOptions.store = memoryChunkStore;
 }
 const torrent = client.add(options.torrentId, torrentOptions);
+// 后台拉取 tracker 列表并追加到当前 torrent（不阻塞启动）
+void (async () => {
+    try {
+        const extraTrackers = await fetchTrackers();
+        if (!extraTrackers.length || torrent.destroyed) return;
+        const existing = new Set(torrent.announce || []);
+        const merged = [...new Set([...existing, ...extraTrackers])];
+        if (merged.length === existing.size) return;
+        torrent.announce = merged;
+        // 重建 discovery 以使用新的 tracker 列表（已建立的 peer 连接不受影响）
+        // 注意：必须先清空 torrent.discovery，否则 _startDiscovery 会因 this.discovery 非空直接返回
+        const oldDiscovery = torrent.discovery;
+        if (oldDiscovery) {
+            torrent.discovery = null;
+            oldDiscovery.destroy(() => {
+                if (!torrent.destroyed) {
+                    torrent._startDiscovery?.();
+                    log('已追加 tracker：共', merged.length, '个');
+                }
+            });
+        }
+        else {
+            log('已追加 tracker：共', merged.length, '个');
+        }
+    }
+    catch (e) {
+        log('tracker 列表追加失败：' + ((e && e.message) || e));
+    }
+})();
 torrent.on('infoHash', () => log('信息哈希：', torrent.infoHash));
 torrent.on('metadata', () => {
     log('元数据已下载');
@@ -122,6 +168,19 @@ if (typeof _origUpdateWire === 'function') {
     torrent._updateWire = function (wire) {
         resortSelections();
         return _origUpdateWire.call(this, wire);
+    };
+}
+else {
+    log('警告：webtorrent 未提供 _updateWire，播放位置选区可能无法保持最前');
+}
+// 包裹 _startDiscovery：discovery（及其 tracker client）创建后立即绑定 update 监听，
+// 避免首个 announce 响应早于 sendOverlay 的轮询而漏计
+const _origStartDiscovery = torrent._startDiscovery;
+if (typeof _origStartDiscovery === 'function') {
+    torrent._startDiscovery = function () {
+        const ret = _origStartDiscovery.call(this);
+        bindTrackerClient();
+        return ret;
     };
 }
 let server = client.createServer();
@@ -203,7 +262,13 @@ function updatePlaybackSelection() {
     const to = Math.min(fileEndPiece, targetPiece + PLAYBACK_PREFETCH_PIECES);
     const list = torrent._selections;
     const items = list?._items;
-    if (!items) return;
+    if (!items) {
+        if (!warnedNoSelections) {
+            warnedNoSelections = true;
+            log('警告：webtorrent 未提供 _selections._items，播放位置优先级选区已停用');
+        }
+        return;
+    }
     // 复用我们插入的 selection 对象（不经过 torrent.select，避免其 concatenate 合并把整个种子提权）
     let item = playbackSelection;
     if (item && !items.includes(item)) {
@@ -226,7 +291,13 @@ function updatePlaybackSelection() {
     }
     try {
         list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-        torrent.critical(from, Math.min(to, from + 2));
+        // 清理上一轮的 critical 标记（webtorrent 的 critical() 只增不清）
+        if (Array.isArray(torrent._critical) && lastCritical) {
+            for (let k = lastCritical.from; k <= lastCritical.to; k++) torrent._critical[k] = false;
+        }
+        const criticalTo = Math.min(to, from + 2);
+        torrent.critical(from, criticalTo);
+        lastCritical = { from, to: criticalTo };
         torrent._updateSelections();
     }
     catch (e) {
@@ -238,6 +309,10 @@ function clearPlaybackSelection() {
     if (!playbackSelection) return;
     const item = playbackSelection;
     playbackSelection = null;
+    if (Array.isArray(torrent._critical) && lastCritical) {
+        for (let k = lastCritical.from; k <= lastCritical.to; k++) torrent._critical[k] = false;
+        lastCritical = null;
+    }
     try {
         const items = torrent._selections?._items;
         if (items) {
@@ -317,6 +392,7 @@ function startPlayback() {
     attachFiles(audioFiles, 'audio', '音轨');
 }
 function sendOverlay() {
+    bindTrackerClient();
     const B = (text) => '{\\b1}' + text + '{\\b0}';
     const raw = (text) => assStop + text.replace(/\$/g, '$$$$') + assStart;
     const bar = buildProgressBar(torrent.pieces);
@@ -324,10 +400,11 @@ function sendOverlay() {
     const downloaded = formatNumber(torrent.downloaded, 'B', 2);
     const uploaded = formatNumber(torrent.uploaded, 'B', 2);
     const size = formatNumber(torrent.length, 'B', 2);
-    const timeRemaining = torrent.timeRemaining ? formatNumber(torrent.timeRemaining, 'ms', 1) : '';
+    const timeRemaining = Number.isFinite(torrent.timeRemaining) && torrent.timeRemaining > 0 ? formatDuration(torrent.timeRemaining) : '';
     const download = formatNumber(torrent.downloadSpeed, 'B', 2) + '/s';
     const upload = formatNumber(torrent.uploadSpeed, 'B', 2) + '/s';
     const ratio = torrent.uploaded / torrent.downloaded;
+    const trackerStats = getTrackerStats();
     const lines = [
         `${B('种子：')}  ${raw(torrent.name ?? torrent.infoHash ?? '')}`,
         `  ${B('进度：')}  ${bar}  ${progress === 100 ? progress : progress.toFixed(1)}%`,
@@ -336,31 +413,25 @@ function sendOverlay() {
         `  ${B('剩余时间：')}  ${timeRemaining}`,
         `  ${B('分享率：')}  ${(ratio || 0).toFixed(2)}`,
         `  ${B('节点：')}  ${torrent.numPeers}`,
+        `  ${B('Tracker：')}  ${trackerStats.total ? trackerStats.connected + '/' + trackerStats.total : '-'}`,
     ];
-    if (currentFile) {
-        const match = /http:\/\/localhost:\d+\/webtorrent\/(.+)/.exec(currentFile);
-        const pathname = match?.[1];
-        if (pathname) {
-            const [, ..._filePath] = pathname.split('/');
-            const filePath = decodeURI(_filePath.join('/'));
-            const file = torrent.files.find(file => file.path.replace(/\\/g, '/') === filePath);
-            if (file) {
-                const startPiece = Math.floor(file.offset / torrent.pieceLength | 0);
-                const endPiece = Math.ceil((file.offset + file.length - 1) / torrent.pieceLength | 0);
-                const pieces = torrent.pieces.slice(startPiece, endPiece + 1);
-                const _downloaded = Math.max(Math.min(torrent.downloaded, file.downloaded), 0);
-                const bar = buildProgressBar(pieces);
-                const progress = Math.floor(Math.max(Math.min(file.progress, 1), 0) * 1000) / 10;
-                const downloaded = formatNumber(_downloaded, 'B', 2);
-                const size = formatNumber(file.length, 'B', 2);
-                lines.push(...[
-                    '',
-                    `${B('文件：')}  ${raw(file.name)}`,
-                    `  ${B('进度：')}  ${bar}  ${progress === 100 ? progress : progress.toFixed(1)}%`,
-                    `  ${B('已下载：')}  ${downloaded.padEnd(10, '\u2003')}  ${B('大小：')}  ${size}`
-                ]);
-            }
-        }
+    const currentPlaybackFile = getCurrentPlaybackFile();
+    if (currentPlaybackFile) {
+        const file = currentPlaybackFile;
+        const startPiece = Math.max(0, Math.floor(file.offset / torrent.pieceLength));
+        const endPiece = Math.min(torrent.pieces.length - 1, Math.floor((file.offset + file.length - 1) / torrent.pieceLength));
+        const pieces = torrent.pieces.slice(startPiece, endPiece + 1);
+        const _downloaded = Math.max(Math.min(torrent.downloaded, file.downloaded), 0);
+        const bar = buildProgressBar(pieces);
+        const progress = Math.floor(Math.max(Math.min(file.progress, 1), 0) * 1000) / 10;
+        const downloaded = formatNumber(_downloaded, 'B', 2);
+        const size = formatNumber(file.length, 'B', 2);
+        lines.push(...[
+            '',
+            `${B('文件：')}  ${raw(file.name)}`,
+            `  ${B('进度：')}  ${bar}  ${progress === 100 ? progress : progress.toFixed(1)}%`,
+            `  ${B('已下载：')}  ${downloaded.padEnd(10, '\u2003')}  ${B('大小：')}  ${size}`
+        ]);
     }
     // 文件列表：所有文件及各自下载进度（浮层激活时显示）
     // 元数据未下载时先显示占位行，避免文件列表整块缺失
@@ -399,6 +470,43 @@ function formatNumber(value, unit, fractionDigits = 0) {
     value = value || 0;
     const res = convert(value).from(unit).toBest();
     return res.val.toFixed(fractionDigits) + ' ' + res.unit;
+}
+// 剩余时间格式化：ms 传进来；小于 1s 显示 ms，随后 s/min/h/d
+function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    const s = ms / 1000;
+    if (s < 60) return s.toFixed(1) + ' s';
+    const m = s / 60;
+    if (m < 60) return Math.floor(m) + ' min ' + Math.round(s % 60) + ' s';
+    const h = m / 60;
+    if (h < 24) return Math.floor(h) + ' h ' + Math.round(m % 60) + ' min';
+    const d = h / 24;
+    return d.toFixed(1) + ' d';
+}
+// 监听 tracker client 的 update 事件（bittorrent-tracker 在 announce 成功后发送）
+// discovery 重建后会换新的 tracker client，因此每次调用都检查实例是否变化
+function bindTrackerClient() {
+    const tracker = torrent.discovery?.tracker;
+    if (!tracker || tracker === trackedTrackerClient) return;
+    trackedTrackerClient = tracker;
+    tracker.on('update', (res) => {
+        const url = res && res.announce;
+        if (url) trackerConnected.set(url, Date.now());
+    });
+}
+function getTrackerStats() {
+    const tracker = torrent.discovery?.tracker;
+    const list = tracker?._trackers || [];
+    const urls = new Set(list.map(t => t && t.announceUrl).filter(Boolean));
+    if (!urls.size) {
+        // 回退：用 torrent.announce（announce 列表）作为总数
+        const announce = Array.isArray(torrent.announce) ? torrent.announce : [];
+        return { connected: 0, total: announce.length };
+    }
+    let connected = 0;
+    for (const url of urls) if (trackerConnected.has(url)) connected++;
+    return { connected, total: urls.size };
 }
 function buildProgressBar(pieces) {
     const fullBar = pieces.map(p => p ? 1 - (p.missing / p.length) : 1);

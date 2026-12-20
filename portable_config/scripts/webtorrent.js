@@ -17,6 +17,10 @@ var overlayText = '';
 // 文件列表（所有文件 + 各自下载进度），浮层激活时附在信息下方
 var filesText = '';
 var playlist = [];
+// 播放列表是否已经打开（避免 idle 重入时重复 loadfile 追加）
+var playlistOpened = false;
+// idle 重播的定时器（去抖：多次 idle 变化只保留一个）
+var idleOpenTimer = null;
 // 字幕：媒体 URL -> [{ url, name }]；已添加过的字幕按当前播放 URL 记录，避免重复 sub-add
 var subsByMedia = {};
 var subsAdded = {};
@@ -102,6 +106,10 @@ function clearOverlay() {
     mp.osd_message('', 0);
 }
 function openPlaylist() {
+    if (playlistOpened) {
+        return;
+    }
+    playlistOpened = true;
     for (var i = 0; i < playlist.length; i++) {
         var item = playlist[i];
         if (!item) {
@@ -113,6 +121,16 @@ function openPlaylist() {
         else {
             mp.commandv('loadfile', item, 'append');
         }
+    }
+}
+// 清空已加载的播放列表并重置标记（下次 openPlaylist 会重新加载）
+function resetPlaylistOpened() {
+    playlistOpened = false;
+}
+function cancelIdleTimer() {
+    if (idleOpenTimer) {
+        clearTimeout(idleOpenTimer);
+        idleOpenTimer = null;
     }
 }
 function onData(_data) {
@@ -221,8 +239,16 @@ function applySubs() {
         return;
     }
     // sub-add 后轨道才出现在 track-list 中，延迟一点再选中文轨道
-    setTimeout(selectChineseSub, 150);
+    // debounce：多条字幕几乎同时到达时不重复调度
+    if (chineseSubTimer) {
+        clearTimeout(chineseSubTimer);
+    }
+    chineseSubTimer = setTimeout(function () {
+        chineseSubTimer = null;
+        selectChineseSub();
+    }, 150);
 }
+var chineseSubTimer = null;
 function selectChineseSub() {
     var tracks = mp.get_property_native('track-list', []) || [];
     var chinese = null;
@@ -236,10 +262,27 @@ function selectChineseSub() {
         mp.set_property_number('sid', chinese.id);
     }
 }
+// 播放列表已打开后，如果出现 idle（例如用户按 stop / 播完进入空闲），
+// 去抖后重新打开播放列表；多次 idle 变化只保留一个定时器。
+// （注意：runHook 刚注册 observe 时 idle-active 为 true，此时 playlistOpened=false，不会触发）
 function onIdleActiveChange(name, idleActive) {
     if (idleActive && playlist.length) {
+        if (!playlistOpened) {
+            return;
+        }
         mp.set_property('pause', 'yes');
-        setTimeout(openPlaylist, 1000);
+        cancelIdleTimer();
+        idleOpenTimer = setTimeout(function () {
+            idleOpenTimer = null;
+            if (!mp.get_property_native('idle-active')) {
+                return;
+            }
+            resetPlaylistOpened();
+            openPlaylist();
+        }, 1000);
+    }
+    else {
+        cancelIdleTimer();
     }
 }
 function onLoadHook() {
@@ -300,6 +343,9 @@ function runHook(url) {
     subsAdded = {};
     audiosByMedia = {};
     audiosAdded = {};
+    playlist = [];
+    playlistOpened = false;
+    cancelIdleTimer();
     mp.register_event('file-loaded', onFileLoaded);
     mp.observe_property('idle-active', 'bool', onIdleActiveChange);
     var args = __assign({ torrentId: url, socketName: socketName }, options);
@@ -322,24 +368,47 @@ function getSocketName() {
     }
     return socketName;
 }
+function realScriptFile() {
+    var f = mp.get_script_file() || '';
+    if (/^(?:[a-zA-Z]:[\\/]|[\\/]{2})/.test(f)) {
+        return f.replace(/\\/g, '/');
+    }
+    try {
+        var r = mp.command_native({
+            name: 'subprocess',
+            args: [options.node_path, '-p', 'require("fs").realpathSync(' + JSON.stringify(f) + ')'],
+            playback_only: false,
+            capture_stdout: true
+        });
+        var first = r && r.stdout ? r.stdout.split(/\r\n|\r|\n/)[0] : '';
+        if (first) {
+            return first.replace(/\\/g, '/');
+        }
+    }
+    catch (_e) { }
+    return f;
+}
 function getNodeScriptPath() {
-    // node 脚本必须在 node_modules 内（否则 Node 无法解析 webtorrent 等依赖）
-    // 补丁版源码维护在 portable_config/webtorrent/webtorrent.node.js，
-    // 部署/更新时需复制到 node_modules/webtorrent-mpv-hook/build/webtorrent.node.js
+    // 独立源码：<播放器根>/.src/webtorrent-mpv-hook/webtorrent.node.js
+    // （依赖通过该目录的 node_modules 联接解析，由 sync.mjs 建立）
+    // 若不存在则回退到部署副本 node/node_modules/webtorrent-mpv-hook/build/webtorrent.node.js
+    var scriptFile = realScriptFile();
+    var rootDir = scriptFile.replace(/[\\/]portable_config[\\/]scripts[\\/][^\\/]*$/i, '');
+    if (rootDir && rootDir !== scriptFile) {
+        var srcScript = rootDir + '/.src/webtorrent-mpv-hook/webtorrent.node.js';
+        var srcModules = rootDir + '/.src/webtorrent-mpv-hook/node_modules';
+        if (mp.utils.file_info(srcScript) && mp.utils.file_info(srcModules)) {
+            return srcScript;
+        }
+    }
     var nodeDir = options.node_path.replace(/[\\/][^\\/]*$/, '');
     var bundled = mp.command_native(['expand-path', nodeDir + '/node_modules/webtorrent-mpv-hook/build/webtorrent.node.js'], '');
     if (bundled && mp.utils.file_info(bundled)) {
         return bundled;
     }
-    var realPath = mp.command_native({
-        name: 'subprocess',
-        args: [options.node_path, '-p', "require('fs').realpathSync('".concat(mp.get_script_file().replace(/\\/g, '\\\\'), "')")],
-        playback_only: false,
-        capture_stdout: true
-    });
     try {
         var _a, _b;
-        var scriptPath = (_b = (_a = realPath.stdout.split(/\r\n|\r|\n/)) === null || _a === void 0 ? void 0 : _a[0]) === null || _b === void 0 ? void 0 : _b.replace(/webtorrent\.js$/, 'webtorrent.node.js');
+        var scriptPath = (_b = (_a = scriptFile.split(/\r\n|\r|\n/)) === null || _a === void 0 ? void 0 : _a[0]) === null || _b === void 0 ? void 0 : _b.replace(/webtorrent\.js$/, 'webtorrent.node.js');
         if (!scriptPath) {
             throw new Error();
         }
@@ -354,15 +423,15 @@ function onWebTorrentExit(success, _result) {
     overlayText = '';
     filesText = '';
     clearOverlay();
-    var result = _result;
+    var result = _result || {};
     if (!success) {
         mp.msg.error('WebTorrent 启动失败');
     }
     else if (result.stderr) {
-        mp.msg.error(result.stderr);
+        mp.msg.error(String(result.stderr).trim());
     }
     else if (result.status) {
-        mp.msg.error('WebTorrent 运行出错并退出');
+        mp.msg.error('WebTorrent 运行出错并退出（状态码 ' + result.status + '）');
     }
     mp.unregister_script_message('osd-data');
     mp.unregister_script_message('files-data');
@@ -374,6 +443,9 @@ function onWebTorrentExit(success, _result) {
     subsAdded = {};
     audiosByMedia = {};
     audiosAdded = {};
+    cancelIdleTimer();
+    playlistOpened = false;
+    playlist = [];
     mp.unregister_event(onFileLoaded);
     mp.unobserve_property(onIdleActiveChange);
     mp.remove_key_binding('toggle-info');

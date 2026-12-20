@@ -39,6 +39,7 @@ mpv/
 ├─ .src/cplugin/thumbpreview/        # 缩略图 C 插件源码（入库）
 ├─ .src/cplugin/audioviz/            # 音频可视化 C 插件源码（入库）
 ├─ .src/cplugin/openfile/            # 文件对话框 C 插件源码（入库）
+├─ .src/webtorrent-mpv-hook/        # WebTorrent 集成独立源码（入库，sync.mjs 同步到运行位置）
 ├─ .tmp/                            # 临时开发目录（不入库：编译工具链）
 ├─ .refs/  .backup/  .test/         # 本地参考 / 备份 / 测试素材（不入库）
 ```
@@ -57,6 +58,7 @@ mpv/
 | 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/audioviz.md`、`doc/openfile.md`、`doc/webtorrent.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
 | 安装脚本 | `installer/install-vapoursynth.ps1`、`installer/uninstall-vapoursynth.ps1` |
 | 插件源码 | `.src/cplugin/thumbpreview/`、`.src/cplugin/audioviz/`、`.src/cplugin/openfile/` 下的源码/Makefile/mpv/client.h |
+| WebTorrent 源码 | `.src/webtorrent-mpv-hook/`（`webtorrent.js`、`webtorrent.node.js`、`package.json`、`sync.mjs`） |
 
 **不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`portable_config/plugins/audioviz.dll`、`portable_config/plugins/openfile.dll`、`portable_config/plugins/openfile-dialog.exe`、`*.glsl` 着色器本体、
 `portable_config/vs/` 插帧脚本、`vapoursynth/` 运行时、日志/缓存/截图/字体、
@@ -157,7 +159,7 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 | `audio-exclusive.lua` | 运行时切换音频输出共享/独占（`script-message-to audio_exclusive audio-exclusive-toggle`） |
 | `filesorting.lua` | 按目录排序播放：直接打开目录或 `sort:<目录>`、`sort-name:`、`sort-created:`（创建时间）、`sort-modified:`（修改时间）、`sort-size:`（默认按名称，`enabled` / `always_sort` / `default_sort` 等配置见 `script-opts/filesorting.conf`） |
 | `progressbar.lua` | 窗口底部全宽播放进度条（已播放蓝色、未播放白色），播放期间一直显示；配置见 `script-opts/progressbar.conf` |
-| `webtorrent.js` | 磁力链接 / info-hash / `.torrent` 流式播放（webtorrent-mpv-hook，便携 Node 在 `node/`，说明见 `doc/webtorrent.md`） |
+| `webtorrent.js` | 磁力链接 / info-hash / `.torrent` 流式播放（独立源码 `.src/webtorrent-mpv-hook/`，便携 Node 在 `node/`，说明见 `doc/webtorrent.md`） |
 
 ### 音频可视化
 
@@ -175,7 +177,7 @@ helper 进程避免 mpv 的 UTF-8 代码页导致 `desktop.ini` 中 GBK 本地�
 
 ### WebTorrent 流式播放
 
-由 `portable_config/scripts/webtorrent.js`（webtorrent-mpv-hook 构建产物，已做便携补丁）实现：
+由 `portable_config/scripts/webtorrent.js`（源码在 `.src/webtorrent-mpv-hook/`，本地独立分支）实现：
 `mpv <magnet链接|info-hash|.torrent>` 即可流式播放，`p` 切换信息浮层。
 便携 Node.js 位于 `node/`；`.torrent` 缓存到 `portable_config/cache/.torrent/`，
 tracker 可在 `script-opts/webtorrent.conf` 配置（默认含 ngosang/trackerslist 与

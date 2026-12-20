@@ -5,26 +5,39 @@
 
 ## 部署方式（便携 Node）
 
-便携 Node.js 位于播放器根目录下的 `node/`，`webtorrent-mpv-hook` 安装在其
-`node_modules/` 中；mpv 侧脚本为 `portable_config/scripts/webtorrent.js`，
-Node 侧补丁版脚本源码为 `portable_config/webtorrent/webtorrent.node.js`。
+WebTorrent 集成现在作为独立项目放在 `.src/webtorrent-mpv-hook/`，不再依赖
+`node_modules/webtorrent-mpv-hook/build/` 里的上游脚本（该包只保留 npm 依赖目录）。
+运行时位置由 `sync.mjs` 同步：
+
+- `.src/webtorrent-mpv-hook/webtorrent.js` → `portable_config/scripts/webtorrent.js`（mpv 侧脚本）
+- `.src/webtorrent-mpv-hook/webtorrent.node.js` → `node/node_modules/webtorrent-mpv-hook/build/webtorrent.node.js`（Node 侧部署副本）
+- `.src/webtorrent-mpv-hook/node_modules` 是指向 `node/node_modules/webtorrent-mpv-hook/node_modules` 的
+  目录联接（junction），让 `.src` 下的 Node 脚本能直接解析 webtorrent 等依赖
+
+mpv 侧脚本 `getNodeScriptPath()` 优先直接运行 `.src/webtorrent-mpv-hook/webtorrent.node.js`
+（通过 `mp.get_script_file()` 推导项目根目录），这样改完 `.src` 源码即生效。
+若该路径或依赖联接不存在，则回退到部署副本。
 
 ### 目录结构
 
 ```
 mpv/
+├─ .src/webtorrent-mpv-hook/           # 入库：独立源码（唯一真源）
+│  ├─ webtorrent.js                     # mpv 侧脚本源码
+│  ├─ webtorrent.node.js                # Node 侧脚本源码
+│  ├─ package.json                      # 依赖声明（webtorrent 3.0.21 等）
+│  ├─ sync.mjs                          # 同步到运行位置 + 建立依赖联接
+│  └─ node_modules -> node/node_modules/webtorrent-mpv-hook/node_modules（junction，不入库）
 ├─ node/                                # 便携 Node.js（不入库）
 │  ├─ node.exe                          # v26.15.1 LTS (win-x64)
 │  ├─ npm.cmd / npx.cmd
 │  └─ node_modules/
 │     └─ webtorrent-mpv-hook/
-│        └─ build/
-│           ├─ webtorrent.js            # mpv JS 脚本（已复制到 scripts/）
-│           └─ webtorrent.node.js       # Node 侧脚本（部署位置，需用入库补丁版覆盖）
+│        ├─ build/webtorrent.node.js    # Node 侧部署副本（由 sync.mjs 写入）
+│        └─ node_modules/               # npm 依赖（webtorrent、mpv-json-ipc、convert-units…）
 ├─ portable_config/
-│  ├─ scripts/webtorrent.js             # 入库：打了便携补丁的 mpv JS 脚本
-│  ├─ webtorrent/webtorrent.node.js     # 入库：打了补丁的 Node 侧脚本源码
-│  ├─ script-opts/webtorrent.conf       # 入库：脚本配置（含 tracker 列表）
+│  ├─ scripts/webtorrent.js             # mpv 侧脚本运行位置（由 sync.mjs 写入）
+│  ├─ script-opts/webtorrent.conf       # 脚本配置（含 tracker 列表）
 │  ├─ cache/.torrent/                   # .torrent 缓存目录（不入库）
 │  └─ scripts/ipc.lua                   # 提供 input-ipc-server 管道（webtorrent 复用）
 └─ doc/webtorrent.md
@@ -36,7 +49,7 @@ mpv/
 # 1. 下载便携 Node.js（win-x64 zip），解压到播放器根目录的 node/
 #    https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip
 
-# 2. 安装 webtorrent-mpv-hook 到便携 node 的 node_modules
+# 2. 安装依赖到便携 node（上游包只作为依赖容器，build/ 里的上游脚本不再使用）
 node\npm.cmd install -g --prefix node --ignore-scripts webtorrent-mpv-hook
 
 # 3. 补下载 node-datachannel 原生模块（install 脚本被上一步跳过）
@@ -44,9 +57,11 @@ cd node\node_modules\webtorrent-mpv-hook\node_modules\node-datachannel
 node\npm.cmd run install
 cd ..
 
-# 4. 用入库的补丁版覆盖 Node 侧脚本
-copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-mpv-hook\build\webtorrent.node.js
+# 4. 同步独立源码到运行位置，并建立 .src 的依赖联接
+node .src\webtorrent-mpv-hook\sync.mjs
 ```
+
+修改源码后：改 `.src/webtorrent-mpv-hook/*` → 运行 `node .src/webtorrent-mpv-hook/sync.mjs` 同步。
 
 ### 补丁说明
 
@@ -70,10 +85,14 @@ copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-
 
 1. **`.torrent` 缓存**：`torrent.on('metadata')` 时把 `torrent.torrentFile` 写到
    `options.torrent_path`（默认 `portable_config/cache/.torrent/<名称>.torrent`）。
-2. **tracker 注入**：启动时拉取 `options.tracker_lists` 的 tracker 列表，与
-   `options.trackers` 合并去重后通过 `client.add(..., { announce })` 传给 webtorrent；
-   拉取失败时回退到静态 `trackers`。
-3. 浮层文本/日志汉化。
+2. **tracker 注入**：启动时先用静态 `options.trackers` 立即 `client.add(..., { announce })` 启动，
+   同时后台拉取 `options.tracker_lists` 的 tracker 列表，合并去重后更新 `torrent.announce`
+   并重建 `torrent.discovery`（不阻塞启动；拉取失败不影响已有静态列表）。
+   注：bittorrent-tracker 的 http-tracker 对 gzip 响应会在读完响应体后 `abort()`，
+   在 Node 原生 fetch（undici）下会产生未处理的 `AbortError`，已在 `unhandledRejection` 中忽略。
+3. 浮层文本/日志汉化；剩余时间按 `ms/s/min/h/d` 格式化（速度 0 / 无剩余时间时留空，
+   不再显示 `Infinity ns`）；新增 `Tracker： 已响应数/总数` 行（监听 tracker client 的 `update` 事件，
+   收到 announce 响应即计入已连接）。
 4. **字幕/音轨处理**：播放列表只放视频文件（无视频时退回非字幕媒体文件，纯音频仅无视频时才进列表）；
    字幕与音频文件按名称匹配视频（`视频名.xx.srt` / `视频名-xx.srt` / `视频名.xx.m4a` …，不匹配的忽略），
    下载完整（`done`）后才通知 mpv 添加，多语言字幕/音轨全部加载（中文字幕优先由 mpv 侧选中）。
@@ -84,10 +103,19 @@ copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-
   并设 `critical`），位置变化或 seek 后跟着移动，避免带宽被后面部分占满而卡在当前播放位置。
   选区直接插入 `torrent._selections._items`（绕过 `torrent.select` 的 `concatenate` 合并）；
   由于 webtorrent 的 `trySelectWire` → `shufflePriority` 会把所有非零优先级选区作为一组轮换（swap），
-  会在 `download`/`verified` 事件及 `_updateWire` 包装中重新按优先级排序，确保选区始终排在最前。
+  会在 `download`/`verified` 事件及 `_updateWire` 包装中重新按优先级排序，确保选区始终排在最前；
+  每轮重新设置 `critical` 时会清除上一轮的 `_critical` 标记。
 
-`portable_config/scripts/webtorrent.js` 与 `portable_config/webtorrent/webtorrent.node.js`
-均已入库；升级上游时重新复制 `build/` 下两个文件并重新应用补丁。
+源码已完全独立在 `.src/webtorrent-mpv-hook/`（不再依赖上游 `webtorrent-mpv-hook` 的
+`build/` 文件）；升级 webtorrent 等依赖时只需更新 `node/node_modules` 里的 npm 包。
+
+**对 `webtorrent.js` 的健壮性修补**：
+
+- `onWebTorrentExit` 把 `result` 兜底为 `{}`，避免回调参数为 nil 时抛错跳过注销；状态码会显示出来。
+- `getNodeScriptPath()` 的 node `-p` 表达式改用 `JSON.stringify` 构造路径，避免单引号注入。
+- `applySubs()` 的中文字幕选中改为 debounce（多条字幕同时到达时只调度一次）。
+- `onIdleActiveChange` 的 idle 重播加去抖（`idleOpenTimer`）并用 `playlistOpened` 标记防止重复 `loadfile` 追加；
+  `runHook` / `onWebTorrentExit` 时重置；idle 重播本身保留（上游行为）。
 
 ## 配置（`portable_config/script-opts/webtorrent.conf`）
 
