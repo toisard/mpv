@@ -74,11 +74,17 @@ copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-
    `options.trackers` 合并去重后通过 `client.add(..., { announce })` 传给 webtorrent；
    拉取失败时回退到静态 `trackers`。
 3. 浮层文本/日志汉化。
-4. **文件列表进度**：每 500ms 发送 `files-data` 消息（所有文件及各自进度、大小，
-  `✓` 表示已完成），仅在手动切换打开的浮层中显示。
 4. **字幕/音轨处理**：播放列表只放视频文件（无视频时退回非字幕媒体文件，纯音频仅无视频时才进列表）；
    字幕与音频文件按名称匹配视频（`视频名.xx.srt` / `视频名-xx.srt` / `视频名.xx.m4a` …，不匹配的忽略），
    下载完整（`done`）后才通知 mpv 添加，多语言字幕/音轨全部加载（中文字幕优先由 mpv 侧选中）。
+   文件列表块用便携字体 `霞鹜文楷等宽 轻便版` + ASS 硬空格（`\h`）对齐：中文宽 = 2 × ASCII 宽，
+   `✓` 也占 2 单位；未完成用两个 `\h` 占位；进度、大小各自右对齐到固定列宽。
+5. **按播放进度分配带宽**：每 500ms 从 mpv 读取 `time-pos` / `duration`，把当前播放位置之后
+  约 30 秒（`PLAYBACK_PREFETCH_PIECES=50` 个 piece）提为最高优先级选区（`PLAYBACK_PRIORITY=10`，
+  并设 `critical`），位置变化或 seek 后跟着移动，避免带宽被后面部分占满而卡在当前播放位置。
+  选区直接插入 `torrent._selections._items`（绕过 `torrent.select` 的 `concatenate` 合并）；
+  由于 webtorrent 的 `trySelectWire` → `shufflePriority` 会把所有非零优先级选区作为一组轮换（swap），
+  会在 `download`/`verified` 事件及 `_updateWire` 包装中重新按优先级排序，确保选区始终排在最前。
 
 `portable_config/scripts/webtorrent.js` 与 `portable_config/webtorrent/webtorrent.node.js`
 均已入库；升级上游时重新复制 `build/` 下两个文件并重新应用补丁。
@@ -126,9 +132,8 @@ mpv movie.torrent                     # .torrent 文件或 URL
 - `p` 切换浮层（`input.conf` 绑定：`p script-binding webtorrent/toggle-info`），
   切换打开的浮层会在总览和当前文件信息下方列出种子里所有文件及各自下载进度
   （`✓` 表示已完成）；
-- `Ctrl+m` 从剪贴板读取磁力链接 / info-hash / `.torrent` 地址并播放
-  （`input.conf` 绑定：`Ctrl+m script-binding webtorrent/open-clipboard`，
-  剪贴板中无有效链接时会 OSD 提示）；
+- `Ctrl+v` 从剪贴板读取地址并播放（`input.conf` 绑定：`Ctrl+v loadfile ${clipboard/text}`，
+  剪贴板中的磁力链接 / info-hash / `.torrent` 由 `on_load` 钩子识别后交给 WebTorrent）；
 - 多文件种子会作为播放列表打开（仅媒体文件；图片、字幕不会成为播放项）；
 - 种子内与视频同名的字幕（如 `Sintel.zh.srt`、`Sintel.en.srt`）和独立音轨文件
   （如 `Sintel.zh.m4a`、`Sintel.en.flac`）在该文件下载完整后自动添加到视频，

@@ -75,65 +75,22 @@ function keyPressHandler() {
         showOverlay();
     }
 }
-// 从剪贴板读取磁力链接/种子地址并播放（input.conf 绑定到 webtorrent/open-clipboard）
-function extractTorrentId(text) {
-    var s = String(text || '').trim();
-    if (!s) {
-        return '';
-    }
-    s = s.replace(/^["'<]+|[\"'>]+$/g, '');
-    var magnetIndex = s.toLowerCase().indexOf('magnet:');
-    if (magnetIndex >= 0) {
-        return s.substring(magnetIndex).split(/[\s"'<>]/)[0];
-    }
-    var m = s.match(/https?:\/\/[^\s"'<>]+\.torrent(\?[^\s"'<>]*)?/i);
-    if (m) {
-        return m[0];
-    }
-    if (/^[0-9a-f]{40}$/i.test(s)) {
-        return s;
-    }
-    if (/^[a-z2-7]{32}$/i.test(s)) {
-        return s;
-    }
-    return '';
-}
-function openFromClipboard() {
-    var text = '';
-    try {
-        text = mp.get_property('clipboard/text', '');
-    }
-    catch (_e) {
-        text = '';
-    }
-    var id = extractTorrentId(text);
-    if (!id) {
-        mp.msg.warn('剪贴板中没有磁力链接或种子地址');
-        mp.osd_message('剪贴板中没有磁力链接或种子地址', 3);
-        return;
-    }
-    if (webTorrentRunning) {
-        mp.msg.warn('WebTorrent 已在运行，忽略新的链接');
-        mp.osd_message('WebTorrent 正在运行，请先停止后再试', 3);
-        return;
-    }
-    mp.msg.info('从剪贴板播放：' + id.substring(0, 80));
-    mp.osd_message('正在从剪贴板打开种子...', 3);
-    mp.commandv('loadfile', id);
-}
 function showOverlay() {
     initialyActive = false;
     active = true;
     printOverlay();
 }
 function printOverlay() {
-    if (!overlayText) {
+    if (!overlayText && !filesText) {
         return;
     }
     if (active || initialyActive) {
         var text = overlayText;
         if (active && filesText) {
-            text += '\n' + filesText;
+            text += (text ? '\n' : '') + filesText;
+        }
+        if (!text) {
+            return;
         }
         var expanded = mp.command_native(['expand-text', text], "");
         mp.osd_message(expanded, 10);
@@ -422,5 +379,3 @@ function onWebTorrentExit(success, _result) {
     mp.remove_key_binding('toggle-info');
 }
 mp.add_hook('on_load', 50, onLoadHook);
-// 常驻绑定：始终可从剪贴板打开种子
-mp.add_key_binding(null, 'open-clipboard', openFromClipboard);

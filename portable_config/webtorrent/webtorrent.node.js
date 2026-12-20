@@ -30,6 +30,14 @@ let exiting = false;
 let socket;
 let jsonIpc;
 let currentFile;
+// 播放位置（秒）与当前文件时长（秒），每 500ms 从 mpv 读取
+let currentTimePos = 0;
+let currentDuration = 0;
+// 当前播放位置对应的下载优先级选择区间（null 表示未设置）
+let playbackSelection = null;
+// 当前位置之后预取的 piece 数（约 30 秒）
+const PLAYBACK_PRIORITY = 10;
+const PLAYBACK_PREFETCH_PIECES = 50;
 const assStart = '${osd-ass-cc/0}';
 const assStop = '${osd-ass-cc/1}';
 
@@ -105,6 +113,17 @@ torrent.on('metadata', () => {
     log('元数据已下载');
     writeTorrentFile(torrent);
 });
+// 保持播放位置选区始终排在最前（webtorrent 的 shufflePriority 会打乱顺序）
+torrent.on('download', resortSelections);
+torrent.on('verified', resortSelections);
+// 更彻底：每次 _updateWire（向 peer 请求新块前的核心调度）前都重新按优先级排序，避免被 shuffle 到后面
+const _origUpdateWire = torrent._updateWire;
+if (typeof _origUpdateWire === 'function') {
+    torrent._updateWire = function (wire) {
+        resortSelections();
+        return _origUpdateWire.call(this, wire);
+    };
+}
 let server = client.createServer();
 server.server.on('error', serverError);
 server.listen(options.port);
@@ -128,6 +147,7 @@ function connectMpv() {
         sendOverlay();
         setInterval(updateCurrentFile, 500);
         setInterval(sendOverlay, 500);
+        setInterval(updatePlaybackSelection, 500);
         if (torrent.ready) {
             startPlayback();
         }
@@ -138,6 +158,100 @@ function connectMpv() {
 }
 function updateCurrentFile() {
     void (jsonIpc.command('get_property', 'path').then(res => currentFile = res.data));
+    void (jsonIpc.command('get_property', 'time-pos').then(res => {
+        const v = Number(res.data);
+        if (Number.isFinite(v) && v >= 0) currentTimePos = v;
+    }));
+    void (jsonIpc.command('get_property', 'duration').then(res => {
+        const v = Number(res.data);
+        if (Number.isFinite(v) && v > 0) currentDuration = v;
+    }));
+}
+// 当前播放位置对应的文件及 piece 范围
+function getCurrentPlaybackFile() {
+    if (!currentFile || !torrent.files || !torrent.files.length) return null;
+    const match = /http:\/\/localhost:\d+\/webtorrent\/(.+)/.exec(currentFile);
+    const pathname = match?.[1];
+    if (!pathname) return null;
+    const [, ...filePathParts] = pathname.split('/');
+    const filePath = decodeURI(filePathParts.join('/'));
+    return torrent.files.find(file => file.path.replace(/\\/g, '/') === filePath) || null;
+}
+// 按播放进度调整下载选择：优先下载播放位置之后的 piece，避免带宽被后面的内容占满导致卡在前面
+// 注意：webtorrent 的 trySelectWire 在请求窗口满后会调用 shufflePriority，把“非零优先级”的
+// 选区当作一组轮换（swap），会把我们的选区挤到后面；因此需要在下载事件中重新按优先级排序
+function resortSelections() {
+    const list = torrent._selections;
+    const items = list?._items;
+    if (!items || !playbackSelection || !items.includes(playbackSelection)) return;
+    list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+}
+function updatePlaybackSelection() {
+    if (!torrent.ready || torrent.destroyed) return;
+    const file = getCurrentPlaybackFile();
+    if (!file) {
+        clearPlaybackSelection();
+        return;
+    }
+    // 当前播放位置换算为文件内偏移与 piece
+    const totalDuration = currentDuration || 0;
+    const frac = totalDuration > 0 ? Math.max(0, Math.min(currentTimePos / totalDuration, 1)) : 0;
+    const bytePos = Math.min(file.length - 1, Math.max(0, Math.floor(frac * file.length)));
+    const fileEndPiece = Math.min(torrent.pieces.length - 1, Math.floor((file.offset + file.length - 1) / torrent.pieceLength));
+    const targetPiece = Math.min(fileEndPiece, Math.floor((file.offset + bytePos) / torrent.pieceLength));
+    const from = targetPiece;
+    const to = Math.min(fileEndPiece, targetPiece + PLAYBACK_PREFETCH_PIECES);
+    const list = torrent._selections;
+    const items = list?._items;
+    if (!items) return;
+    // 复用我们插入的 selection 对象（不经过 torrent.select，避免其 concatenate 合并把整个种子提权）
+    let item = playbackSelection;
+    if (item && !items.includes(item)) {
+        // 被 _gcSelections 移除（已下载完）→ 需要重新插入
+        item = null;
+    }
+    if (item) {
+        // 区间变化不大时不重新设置，避免频繁 sort/update 抖动；但仍确保排在最前
+        if (Math.abs(item.from - from) <= 2 && Math.abs(item.to - to) <= 2) {
+            resortSelections();
+            return;
+        }
+        item.from = from;
+        item.to = to;
+        item.offset = 0;
+    }
+    else {
+        item = { from, to, offset: 0, priority: PLAYBACK_PRIORITY, notify: null, isStreamSelection: false };
+        items.push(item);
+    }
+    try {
+        list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        torrent.critical(from, Math.min(to, from + 2));
+        torrent._updateSelections();
+    }
+    catch (e) {
+        log('设置下载优先级失败：' + ((e && e.message) || e));
+    }
+    playbackSelection = item;
+}
+function clearPlaybackSelection() {
+    if (!playbackSelection) return;
+    const item = playbackSelection;
+    playbackSelection = null;
+    try {
+        const items = torrent._selections?._items;
+        if (items) {
+            const i = items.indexOf(item);
+            if (i >= 0) items.splice(i, 1);
+            torrent._updateSelections?.();
+        }
+    }
+    catch (_) { }
+}
+function stopPlaybackSelection() {
+    clearPlaybackSelection();
+    currentTimePos = 0;
+    currentDuration = 0;
 }
 function startPlayback() {
     log('已就绪，开始播放');
@@ -249,23 +363,35 @@ function sendOverlay() {
         }
     }
     // 文件列表：所有文件及各自下载进度（浮层激活时显示）
-    // 整块用等宽字体 + ASS 硬空格（\h）对各列，保证列对齐；同时修复无标记行的列位置
-    const displayWidth = (text) => [...text].reduce((sum, ch) => sum + (ch.codePointAt(0) < 0x80 ? 1 : 2), 0);
-    const nameWidth = Math.max(...torrent.files.map(f => displayWidth(f.name)), 0);
-    const sizeWidth = Math.max(...torrent.files.map(f => formatNumber(f.length, 'B', 2).length), 0);
-    const fileLines = [];
-    for (const file of torrent.files) {
-        const p = Math.floor(Math.max(Math.min(file.progress || 0, 1), 0) * 1000) / 10;
-        const pct = p === 100 ? '100%' : p.toFixed(1) + '%';
-        // 未完成的文件用“\h”占位，保证名字起始列一致
-        const done = file.done ? '\u2713' : '\\h';
-        const pad = '\\h'.repeat(Math.max(nameWidth - displayWidth(file.name), 0) + 2);
-        const pctPad = '\\h'.repeat(Math.max(6 - pct.length, 0));
-        const sizeStr = formatNumber(file.length, 'B', 2);
-        const sizePad = '\\h'.repeat(Math.max(sizeWidth - sizeStr.length, 0));
-        fileLines.push(`${done}${'\\h'}${raw(file.name)}${pad}${pctPad}${pct}${'\\h'.repeat(2)}${sizePad}${sizeStr}`);
+    // 元数据未下载时先显示占位行，避免文件列表整块缺失
+    let filesText;
+    if (!torrent.files || !torrent.files.length) {
+        filesText = `{\\b1}所有文件：{\\b0}\\N{\\fn霞鹜文楷等宽 轻便版}尚未获取到种子信息…`;
     }
-    const filesText = `{\\b1}所有文件：{\\b0}\\N{\\fn${options.font_mono}}${fileLines.join('\\N')}`;
+    else {
+        // 整块用等宽字体 + ASS 硬空格（\h）对各列
+        // 关键：普通 monospace 字体里中文会 fallback 到比例字体（跟 ASCII 宽度比不是 2:1），
+        // 列会错位；改用便携字体里的“霞鹜文楷等宽 轻便版”——中文宽 = 2 × ASCII 宽（实测 1.95~2），
+        // 与下方 displayWidth（中文计 2）的假设一致，各列即可严格对齐
+        const MONO_FONT = '霞鹜文楷等宽 轻便版';
+        const displayWidth = (text) => [...text].reduce((sum, ch) => sum + (ch.codePointAt(0) < 0x80 ? 1 : 2), 0);
+        const nameWidth = Math.max(...torrent.files.map(f => displayWidth(f.name)), 0);
+        const pctWidth = 6;
+        const sizeWidth = Math.max(...torrent.files.map(f => formatNumber(f.length, 'B', 2).length), 0);
+        const fileLines = [];
+        for (const file of torrent.files) {
+            const p = Math.floor(Math.max(Math.min(file.progress || 0, 1), 0) * 1000) / 10;
+            const pct = p === 100 ? '100%' : p.toFixed(1) + '%';
+            // 前缀列固定 2 单位：✓ 在等宽字体里占 2 个 ASCII 宽（同中文）；未完成用两个 \h 占位
+            const done = file.done ? '\u2713' : '\\h\\h';
+            const namePad = '\\h'.repeat(Math.max(nameWidth - displayWidth(file.name), 0) + 2);
+            const pctPad = '\\h'.repeat(Math.max(pctWidth - pct.length, 0));
+            const sizeStr = formatNumber(file.length, 'B', 2);
+            const sizePad = '\\h'.repeat(Math.max(sizeWidth - sizeStr.length, 0));
+            fileLines.push(`${done}${raw(file.name)}${namePad}${pctPad}${pct}${'\\h'.repeat(2)}${sizePad}${sizeStr}`);
+        }
+        filesText = `{\\b1}所有文件：{\\b0}\\N{\\fn${MONO_FONT}}${fileLines.join('\\N')}`;
+    }
     void (jsonIpc.command('script-message-to', 'webtorrent', 'osd-data', assStart + textStyle + lines.join('\n') + assStop));
     void (jsonIpc.command('script-message-to', 'webtorrent', 'files-data', assStart + textStyle + filesText + assStop));
 }
@@ -323,6 +449,7 @@ function exit() {
         return;
     }
     exiting = true;
+    stopPlaybackSelection();
     process.removeListener('SIGINT', exit);
     process.removeListener('SIGTERM', exit);
     server.close(() => {
