@@ -5,7 +5,66 @@ import net from 'net';
 import fs from 'node:fs';
 import path from 'node:path';
 import convert from 'convert-units';
-import { MpvJsonIpc } from 'mpv-json-ipc';
+
+// mpv JSON IPC 客户端：按行缓冲响应。
+// mpv-json-ipc 直接对每个 data chunk 做 split('\n')，响应跨 chunk 时会被丢弃，
+// 导致 Promise 永不结束（如 pollSeekState 卡在 seekPollBusy）；这里改为累积到完整行再解析，
+// 并在连接关闭时结束所有挂起请求。
+class MpvIpcClient {
+    constructor(socket) {
+        this.socket = socket;
+        this.nextId = 0;
+        this.pending = new Map();
+        this.buffer = '';
+        this.closed = false;
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk) => this.onData(chunk));
+    }
+    onData(chunk) {
+        this.buffer += chunk;
+        let index;
+        while ((index = this.buffer.indexOf('\n')) >= 0) {
+            const line = this.buffer.slice(0, index).trim();
+            this.buffer = this.buffer.slice(index + 1);
+            if (!line) continue;
+            let message;
+            try {
+                message = JSON.parse(line);
+            } catch (_) {
+                continue;
+            }
+            if (!message || typeof message.request_id !== 'number') continue;
+            const resolve = this.pending.get(message.request_id);
+            if (!resolve) continue;
+            this.pending.delete(message.request_id);
+            resolve(message);
+        }
+    }
+    command(...args) {
+        if (this.closed) return Promise.resolve({ error: 'disconnected' });
+        this.nextId = (this.nextId + 1) >>> 0;
+        if (this.nextId === 0) this.nextId = 1;
+        const id = this.nextId;
+        const payload = JSON.stringify({ command: args, request_id: id }) + '\n';
+        return new Promise((resolve) => {
+            this.pending.set(id, resolve);
+            try {
+                this.socket.write(payload);
+            } catch (_) {
+                this.pending.delete(id);
+                resolve({ error: 'disconnected' });
+            }
+        });
+    }
+    close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.buffer = '';
+        for (const resolve of this.pending.values()) resolve({ error: 'disconnected' });
+        this.pending.clear();
+    }
+}
+
 process.title = 'webtorrent-mpv-hook';
 process.on('SIGINT', exit);
 process.on('SIGTERM', exit);
@@ -20,6 +79,10 @@ process.on('unhandledRejection', (reason) => {
     error(reason);
 });
 const options = JSON.parse(process.argv[2] ?? '{}');
+if (typeof options.socketName !== 'string' || !options.socketName) {
+    console.error('缺少 socketName 参数');
+    process.exit(1);
+}
 if (process.platform === 'win32' && !options.socketName.startsWith("\\\\.\\pipe\\")) {
     options.socketName = "\\\\.\\pipe\\" + options.socketName;
 }
@@ -38,6 +101,11 @@ const textStyle = [
 let exiting = false;
 let socket;
 let jsonIpc;
+// 连接 mpv 后创建的周期轮询定时器（退出时清理）
+const intervals = [];
+// torrent 就绪时 HTTP 服务器可能还没监听完成（如端口被占用后重建），此时延后到 listening
+let pendingStartPlayback = false;
+let playbackStarted = false;
 let currentFile;
 // 播放位置（秒）与当前文件时长（秒），每 500ms 从 mpv 读取
 let currentTimePos = 0;
@@ -352,7 +420,14 @@ if (typeof _origStartDiscovery === 'function') {
 }
 function createServer() {
     const s = client.createServer();
-    s.server.on('error', serverError);
+    s.server.on('error', (err) => serverError(s, err));
+    s.server.once('listening', () => {
+        if (server !== s) return;
+        if (pendingStartPlayback) {
+            pendingStartPlayback = false;
+            startPlayback();
+        }
+    });
     // 拦截 onRequest：对解除阻塞时的重试请求返回 416，让 mpv 的 curl 流立即进入
     // 出错状态并唤醒阻塞在读取上的 demuxer 线程，去执行已排队的 seek
     const origOnRequest = s.onRequest;
@@ -367,29 +442,35 @@ function createServer() {
     }
     return s;
 }
-let server = createServer();
-server.listen(options.port);
-function serverError(err) {
-    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
-        server.destroy();
-        client._server = undefined;
-        server = createServer();
-        server.listen(0);
+let server = null;
+function startServer(port) {
+    server = createServer();
+    server.listen(port);
+}
+function serverError(s, err) {
+    if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        s.server.removeAllListeners('error');
+        if (server === s) server = null;
+        s.destroy();
+        if (!client._server || client._server === s) client._server = undefined;
+        // 端口被占用时换随机端口
+        startServer(0);
         return;
     }
     return error(err);
 }
+startServer(Number(options.port) || 0);
 function connectMpv() {
     socket = net.createConnection(options.socketName);
     socket.unref();
-    jsonIpc = new MpvJsonIpc(socket);
+    jsonIpc = new MpvIpcClient(socket);
     socket.on('connect', () => {
         updateCurrentFile();
         sendOverlay();
-        setInterval(updateCurrentFile, 500);
-        setInterval(sendOverlay, 500);
-        setInterval(updatePlaybackSelection, 500);
-        setInterval(pollSeekState, SEEK_POLL_MS);
+        intervals.push(setInterval(updateCurrentFile, 500));
+        intervals.push(setInterval(sendOverlay, 500));
+        intervals.push(setInterval(updatePlaybackSelection, 500));
+        intervals.push(setInterval(pollSeekState, SEEK_POLL_MS));
         if (torrent.ready) {
             startPlayback();
         }
@@ -397,14 +478,24 @@ function connectMpv() {
             torrent.once('ready', startPlayback);
         }
     });
+    socket.on('error', (err) => {
+        if (!exiting) error(err);
+    });
+    socket.on('close', () => {
+        if (!exiting) exit();
+    });
+}
+function ipcCommand(...args) {
+    if (!jsonIpc) return Promise.resolve({});
+    return jsonIpc.command(...args).catch(() => ({}));
 }
 function updateCurrentFile() {
-    void (jsonIpc.command('get_property', 'path').then(res => currentFile = res.data));
-    void (jsonIpc.command('get_property', 'time-pos').then(res => {
+    void (ipcCommand('get_property', 'path').then(res => currentFile = res.data));
+    void (ipcCommand('get_property', 'time-pos').then(res => {
         const v = Number(res.data);
         if (Number.isFinite(v) && v >= 0) currentTimePos = v;
     }));
-    void (jsonIpc.command('get_property', 'duration').then(res => {
+    void (ipcCommand('get_property', 'duration').then(res => {
         const v = Number(res.data);
         if (Number.isFinite(v) && v > 0) currentDuration = v;
     }));
@@ -416,7 +507,12 @@ function getCurrentPlaybackFile() {
     const pathname = match?.[1];
     if (!pathname) return null;
     const [, ...filePathParts] = pathname.split('/');
-    const filePath = decodeURI(filePathParts.join('/'));
+    let filePath;
+    try {
+        filePath = decodeURIComponent(filePathParts.join('/'));
+    } catch (_) {
+        return null;
+    }
     return torrent.files.find(file => file.path.replace(/\\/g, '/') === filePath) || null;
 }
 // 按播放进度调整下载选择：优先下载播放位置之后的 piece，避免带宽被后面的内容占满导致卡在前面
@@ -712,9 +808,9 @@ function pollSeekState() {
         void (async () => {
             try {
                 const [seekRes, cacheRes, posRes] = await Promise.all([
-                    jsonIpc.command('get_property', 'seeking'),
-                    jsonIpc.command('get_property', 'demuxer-cache-duration'),
-                    jsonIpc.command('get_property', 'time-pos')
+                    ipcCommand('get_property', 'seeking'),
+                    ipcCommand('get_property', 'demuxer-cache-duration'),
+                    ipcCommand('get_property', 'time-pos')
                 ]);
                 seekingActive = !!(seekRes && seekRes.data === true);
                 const cd = Number(cacheRes && cacheRes.data);
@@ -743,10 +839,19 @@ function pollSeekState() {
     checkSeekWatchdog();
 }
 function startPlayback() {
+    if (playbackStarted) return;
+    const address = server && server.server ? server.server.address() : null;
+    const port = address && typeof address === 'object' ? address.port : 0;
+    if (!port) {
+        // HTTP 服务器尚未监听完成（或端口被占用后正在重建），等 listening 后再开始
+        pendingStartPlayback = true;
+        return;
+    }
+    playbackStarted = true;
     log('已就绪，开始播放');
     bindFileStreamTracking();
-    const port = (server?.server?.address()).port;
-    const fileUrl = (file) => `http://localhost:${port}/webtorrent/${torrent.infoHash}/${file.path.replace(/\\/g, '/').split('/').map(encodeURI).join('/')}`;
+    const encodePath = (p) => p.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
+    const fileUrl = (file) => `http://localhost:${port}/webtorrent/${torrent.infoHash}/${encodePath(file.path)}`;
     // 字幕扩展名（与 mpv 的 sub-auto-exts 默认值一致）
     const SUB_EXTS = new Set(['ass', 'idx', 'lrc', 'mks', 'pgs', 'rt', 'sbv', 'scc', 'smi', 'srt', 'srv3', 'ssa', 'sub', 'sup', 'utf', 'utf-8', 'utf8', 'vtt', 'ytt']);
     // 纯音频扩展名：作为音频轨独立处理（不进入播放列表，按名称匹配视频后作为外部音轨添加）
@@ -775,7 +880,7 @@ function startPlayback() {
     const subFiles = allFiles.filter(isSubtitle);
     const audioFiles = allFiles.filter(f => isAudio(f) && !mediaFiles.includes(f));
     const playlist = mediaFiles.map(fileUrl);
-    void (jsonIpc.command('script-message-to', 'webtorrent', 'playlist', JSON.stringify(playlist)));
+    void (ipcCommand('script-message-to', 'webtorrent', 'playlist', JSON.stringify(playlist)));
     // 只为名称匹配的文件（字幕/音轨）对应到视频；文件下载完整后才通知 mpv 添加
     const attachFiles = (files, messageName, kindLabel) => {
         for (const file of files) {
@@ -790,7 +895,7 @@ function startPlayback() {
             }
             const notify = () => {
                 log(kindLabel + '已下载完成：', file.name);
-                void (jsonIpc.command('script-message-to', 'webtorrent', messageName, JSON.stringify({ media: fileUrl(video), url: fileUrl(file), name: file.name })));
+                void (ipcCommand('script-message-to', 'webtorrent', messageName, JSON.stringify({ media: fileUrl(video), url: fileUrl(file), name: file.name })));
             };
             // 加快下载（提高选择优先级）
             try {
@@ -809,7 +914,7 @@ function startPlayback() {
 function sendOverlay() {
     bindTrackerClient();
     const B = (text) => '{\\b1}' + text + '{\\b0}';
-    const raw = (text) => assStop + text.replace(/\$/g, '$$$$') + assStart;
+    const raw = (text) => assStop + String(text ?? '').replace(/\$/g, '$$$$') + assStart;
     const bar = buildProgressBar(torrent.pieces);
     const progress = Math.floor(Math.max(Math.min(torrent.progress, 1), 0) * 1000) / 10;
     const downloadedBytes = torrent.downloaded || 0;
@@ -848,7 +953,7 @@ function sendOverlay() {
     const timeRemaining = Number.isFinite(remainingMs) && remainingMs > 0 ? formatDuration(remainingMs) : '';
     const download = formatNumber(payloadDownloadSpeed, 'B', 2) + '/s';
     const upload = formatNumber(torrent.uploadSpeed, 'B', 2) + '/s';
-    const ratio = torrent.uploaded / torrent.downloaded;
+    const ratio = torrent.downloaded > 0 ? torrent.uploaded / torrent.downloaded : 0;
     const trackerStats = getTrackerStats();
     const lines = [
         `${B('种子：')}  ${raw(torrent.name ?? torrent.infoHash ?? '')}`,
@@ -908,8 +1013,8 @@ function sendOverlay() {
         }
         filesText = `{\\b1}所有文件：{\\b0}\\N{\\fn${MONO_FONT}}${fileLines.join('\\N')}`;
     }
-    void (jsonIpc.command('script-message-to', 'webtorrent', 'osd-data', assStart + textStyle + lines.join('\n') + assStop));
-    void (jsonIpc.command('script-message-to', 'webtorrent', 'files-data', assStart + textStyle + filesText + assStop));
+    void (ipcCommand('script-message-to', 'webtorrent', 'osd-data', assStart + textStyle + lines.join('\n') + assStop));
+    void (ipcCommand('script-message-to', 'webtorrent', 'files-data', assStart + textStyle + filesText + assStop));
 }
 function formatNumber(value, unit, fractionDigits = 0) {
     value = value || 0;
@@ -921,13 +1026,13 @@ function formatDuration(ms) {
     if (!Number.isFinite(ms) || ms <= 0) return '';
     if (ms < 1000) return Math.round(ms) + ' ms';
     const s = ms / 1000;
-    if (s < 60) return s.toFixed(1) + ' s';
-    const m = s / 60;
-    if (m < 60) return Math.floor(m) + ' min ' + Math.round(s % 60) + ' s';
-    const h = m / 60;
-    if (h < 24) return Math.floor(h) + ' h ' + Math.round(m % 60) + ' min';
-    const d = h / 24;
-    return d.toFixed(1) + ' d';
+    if (s < 59.95) return s.toFixed(1) + ' s';
+    const totalSec = Math.round(s);
+    const totalMin = Math.floor(totalSec / 60);
+    if (totalMin < 60) return totalMin + ' min ' + (totalSec % 60) + ' s';
+    const totalHour = Math.floor(totalMin / 60);
+    if (totalHour < 24) return totalHour + ' h ' + (totalMin % 60) + ' min';
+    return (totalHour / 24).toFixed(1) + ' d';
 }
 // 监听 tracker client 的 update 事件（bittorrent-tracker 在 announce 成功后发送）
 // discovery 重建后会换新的 tracker client，因此每次调用都检查实例是否变化
@@ -995,7 +1100,7 @@ function log(...args) {
         console.log(...args);
         return;
     }
-    void (jsonIpc.command('script-message-to', 'webtorrent', 'info', ...args));
+    void ipcCommand('script-message-to', 'webtorrent', 'info', ...args);
 }
 function exit() {
     if (exiting) {
@@ -1005,15 +1110,31 @@ function exit() {
     stopPlaybackSelection();
     process.removeListener('SIGINT', exit);
     process.removeListener('SIGTERM', exit);
-    server.close(() => {
-        client.destroy(() => {
+    for (const handle of intervals) clearInterval(handle);
+    intervals.length = 0;
+    if (jsonIpc) jsonIpc.close();
+    const finish = () => {
+        try {
+            client.destroy(() => {
+                process.exit(0);
+            });
+        } catch (_) {
             process.exit(0);
-        });
-    });
+        }
+    };
+    if (server) {
+        try {
+            server.destroy(() => finish());
+        } catch (_) {
+            finish();
+        }
+    } else {
+        finish();
+    }
 }
 function error(error) {
-    if (typeof error === 'string') {
-        error = new Error(error);
+    if (!(error instanceof Error)) {
+        error = new Error(String(error));
     }
     console.error(error.toString());
     process.exit(1);

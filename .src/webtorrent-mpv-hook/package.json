@@ -7,7 +7,6 @@
   "type": "module",
   "dependencies": {
     "convert-units": "~2.3.4",
-    "mpv-json-ipc": "~1.0.1",
     "webtorrent": "3.0.21"
   }
 }

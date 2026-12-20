@@ -11,6 +11,8 @@ var __assign = (this && this.__assign) || function () {
     return __assign.apply(this, arguments);
 };
 var webTorrentRunning = false;
+// 缓存 Node 脚本路径（首次解析需要同步运行 node realpath，切换实例时无需重复执行）
+var cachedNodeScriptPath = null;
 // 当前 Node 子进程句柄（mp.command_native_async 返回值，用于中止旧实例）
 var subprocessAbort = null;
 // 切换目标：旧实例退出后要启动的新 URL（null 表示无待切换目标）
@@ -152,8 +154,17 @@ function onFilesData(_data) {
     printOverlay();
 }
 function onPlaylist(_playlist) {
-    playlist = JSON.parse(_playlist);
-    openPlaylist();
+    try {
+        var list = JSON.parse(_playlist);
+        if (!Array.isArray(list)) {
+            throw new Error('不是数组');
+        }
+        playlist = list.filter(function (item) { return typeof item === 'string' && item.length > 0; });
+        openPlaylist();
+    }
+    catch (e) {
+        mp.msg.error('播放列表消息解析失败：' + e);
+    }
 }
 function onInfo() {
     var _a;
@@ -239,7 +250,6 @@ function applySubs() {
             continue;
         }
         // 字幕语言由 mpv 从文件名推断（如 Sintel.en.srt -> en）；auto：不强制选中
-        // 添加前再确认文件仍是已完成的（下载完整后才由 Node 通知）
         mp.commandv('sub-add', sub.url, 'auto');
         added[sub.url] = true;
         changed = true;
@@ -299,14 +309,14 @@ function onLoadHook() {
     var url = mp.get_property('stream-open-filename', '');
     try {
         var cleanUrl = url;
-        var magnetIndex = url.indexOf('magnet:');
+        var magnetIndex = url.toLowerCase().indexOf('magnet:');
         if (magnetIndex > 0) {
             cleanUrl = url.substring(magnetIndex);
         }
         if (/^magnet:/i.test(cleanUrl)) {
             runHook(cleanUrl);
         }
-        else if (/\.torrent$/i.test(url)) {
+        else if (/\.torrent(?:[?#].*)?$/i.test(url)) {
             runHook(url);
         }
         else {
@@ -326,7 +336,7 @@ function onLoadHook() {
     }
     catch (_e) {
         var e = _e;
-        mp.msg.error(e.message);
+        mp.msg.error(String((e && e.message) || e));
     }
 }
 function runHook(url) {
@@ -440,6 +450,9 @@ function realScriptFile() {
     return f;
 }
 function getNodeScriptPath() {
+    if (cachedNodeScriptPath) {
+        return cachedNodeScriptPath;
+    }
     // 独立源码：<播放器根>/.src/webtorrent-mpv-hook/webtorrent.node.js
     // （依赖通过该目录的 node_modules 联接解析，由 sync.mjs 建立）
     // 若不存在则回退到部署副本 node/node_modules/webtorrent-mpv-hook/build/webtorrent.node.js
@@ -449,13 +462,15 @@ function getNodeScriptPath() {
         var srcScript = rootDir + '/.src/webtorrent-mpv-hook/webtorrent.node.js';
         var srcModules = rootDir + '/.src/webtorrent-mpv-hook/node_modules';
         if (mp.utils.file_info(srcScript) && mp.utils.file_info(srcModules)) {
-            return srcScript;
+            cachedNodeScriptPath = srcScript;
+            return cachedNodeScriptPath;
         }
     }
     var nodeDir = options.node_path.replace(/[\\/][^\\/]*$/, '');
     var bundled = mp.command_native(['expand-path', nodeDir + '/node_modules/webtorrent-mpv-hook/build/webtorrent.node.js'], '');
     if (bundled && mp.utils.file_info(bundled)) {
-        return bundled;
+        cachedNodeScriptPath = bundled;
+        return cachedNodeScriptPath;
     }
     try {
         var _a, _b;
@@ -463,7 +478,8 @@ function getNodeScriptPath() {
         if (!scriptPath) {
             throw new Error();
         }
-        return scriptPath;
+        cachedNodeScriptPath = scriptPath;
+        return cachedNodeScriptPath;
     }
     catch (_c) {
         throw new Error("无法获取 node 脚本路径。可能原因：\"".concat(options.node_path, "\" 不在 PATH 中或符号链接不正确。"));
@@ -478,7 +494,12 @@ function onWebTorrentExit(success, _result) {
     if (nextUrl !== null) {
         // 主动停止旧实例以切换目标：不记录失败，直接启动新实例
         mp.msg.info('旧 WebTorrent 实例已停止，正在启动新实例');
-        startInstance(nextUrl);
+        try {
+            startInstance(nextUrl);
+        }
+        catch (e) {
+            mp.msg.error(String((e && e.message) || e));
+        }
         return;
     }
     var result = _result || {};
