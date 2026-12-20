@@ -62,9 +62,9 @@ copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-
    `trackers`（静态 tracker 列表）、`tracker_lists`（tracker 列表 URL），并展开 `torrent_path`。
 4. 移除内置的 `p` 键绑定（改为 `input.conf` 绑定 `webtorrent/toggle-info`）；
    日志/错误信息汉化。
-5. **字幕自动加载**：接收 Node 侧 `subtitle` 消息后按当前播放媒体添加字幕
-   （`sub-add <url> auto`，语言由 mpv 从文件名推断，字幕文件不改名），
-   添加后优先选中中文轨道（`zh/zho/chi/chs/cht/zh-cn/...`，否则交由 mpv 的 `slang`）。
+5. **字幕与音轨自动加载**：接收 Node 侧 `subtitle` / `audio` 消息后按当前播放媒体添加外部字幕
+   （`sub-add <url> auto`）或外部音轨（`audio-add <url> auto`，语言/标题由 mpv 从文件名推断，文件不改名），
+   添加后优先选中匹配 `sub_lang_tokens` 的字幕轨道（默认中文，否则交由 mpv 的 `slang`）。
 
 **对上游 `webtorrent.node.js`（Node 侧脚本）的补丁：**
 
@@ -74,9 +74,11 @@ copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-
    `options.trackers` 合并去重后通过 `client.add(..., { announce })` 传给 webtorrent；
    拉取失败时回退到静态 `trackers`。
 3. 浮层文本/日志汉化。
-4. **字幕处理**：播放列表只放媒体文件；字幕文件按名称匹配视频
-   （`视频名.xx.srt` / `视频名-xx.srt`，不匹配的忽略），下载完整（`done`）
-   后才通知 mpv 添加，多语言字幕全部加载（中文优先由 mpv 侧选中）。
+4. **文件列表进度**：每 500ms 发送 `files-data` 消息（所有文件及各自进度、大小，
+  `✓` 表示已完成），仅在手动切换打开的浮层中显示。
+4. **字幕/音轨处理**：播放列表只放视频文件（无视频时退回非字幕媒体文件，纯音频仅无视频时才进列表）；
+   字幕与音频文件按名称匹配视频（`视频名.xx.srt` / `视频名-xx.srt` / `视频名.xx.m4a` …，不匹配的忽略），
+   下载完整（`done`）后才通知 mpv 添加，多语言字幕/音轨全部加载（中文字幕优先由 mpv 侧选中）。
 
 `portable_config/scripts/webtorrent.js` 与 `portable_config/webtorrent/webtorrent.node.js`
 均已入库；升级上游时重新复制 `build/` 下两个文件并重新应用补丁。
@@ -86,6 +88,8 @@ copy portable_config\webtorrent\webtorrent.node.js node\node_modules\webtorrent-
 ```conf
 # 下载保存目录（~~ 为 portable_config；"memory" 全部放内存）
 path=~~/cache
+# 字幕优先语言标记（逗号分隔，留空则不自动优先选中，交由 mpv 的 slang）
+sub_lang_tokens=zh,zho,chi,chs,cht,zh-cn,zh-tw,zh-hans,zh-hant,cn,sc,tc,chinese,中文,简体,繁体
 # .torrent 缓存目录（每个磁力链接/种子获取元数据后写入）
 torrent_path=~~/cache/.torrent
 # tracker 列表 URL（逗号分隔，运行时拉取）
@@ -107,6 +111,8 @@ node_path=~~/../node/node.exe
 - `trackers`：静态列表（默认已包含 ngosang/trackerslist 与 XIU2/TrackersListCollection
   的合集），可在其后继续追加自定义 tracker；
 - 拉取失败不会影响播放，自动使用 `trackers` 中的静态列表。
+- `sub_lang_tokens`：字幕自动加载后优先选中的语言标记（默认中文标记）；
+  按字幕轨道的 `lang` / 标题分词匹配，可按需增删，留空则不自动选中。
 
 ## 用法
 
@@ -117,10 +123,16 @@ mpv movie.torrent                     # .torrent 文件或 URL
 ```
 
 - 播放前会显示信息/进度浮层，播放开始后自动关闭；
-- `p` 切换浮层（`input.conf` 绑定：`p script-binding webtorrent/toggle-info`）；
+- `p` 切换浮层（`input.conf` 绑定：`p script-binding webtorrent/toggle-info`），
+  切换打开的浮层会在总览和当前文件信息下方列出种子里所有文件及各自下载进度
+  （`✓` 表示已完成）；
+- `Ctrl+m` 从剪贴板读取磁力链接 / info-hash / `.torrent` 地址并播放
+  （`input.conf` 绑定：`Ctrl+m script-binding webtorrent/open-clipboard`，
+  剪贴板中无有效链接时会 OSD 提示）；
 - 多文件种子会作为播放列表打开（仅媒体文件；图片、字幕不会成为播放项）；
-- 种子内与视频同名的字幕（如 `Sintel.zh.srt`、`Sintel.en.srt`）在该字幕下载完整后
-  自动添加，全部语言都加载，中文优先选中；字幕文件不改名；
+- 种子内与视频同名的字幕（如 `Sintel.zh.srt`、`Sintel.en.srt`）和独立音轨文件
+  （如 `Sintel.zh.m4a`、`Sintel.en.flac`）在该文件下载完整后自动添加到视频，
+  字幕/音轨全部语言都加载，中文字幕优先选中；文件不改名；
 - 每次播放的磁力链接/种子在获取元数据后会缓存一份 `.torrent` 到
   `portable_config/cache/.torrent/`；
 - 需要播放器已提供 `input-ipc-server`（本项目由 `scripts/ipc.lua` 设置

@@ -103,7 +103,8 @@ mpv/
 | `Alt+e` | 音频输出共享/独占切换 |
 | `Ctrl+o` | 打开文件（系统文件对话框，可多选） |
 | `Alt+s` / `Alt+a` | 添加字幕 / 添加音轨（系统文件对话框） |
-| `p` | 切换 WebTorrent 信息/进度浮层 |
+| `p` | 切换 WebTorrent 信息/进度浮层（含所有文件下载进度列表） |
+| `Ctrl+m` | 从剪贴板读取磁力链接并播放 |
 | `Ctrl+q` | 退出并保存播放进度 |
 
 
@@ -178,8 +179,8 @@ helper 进程避免 mpv 的 UTF-8 代码页导致 `desktop.ini` 中 GBK 本地�
 `mpv <magnet链接|info-hash|.torrent>` 即可流式播放，`p` 切换信息浮层。
 便携 Node.js 位于 `node/`；`.torrent` 缓存到 `portable_config/cache/.torrent/`，
 tracker 可在 `script-opts/webtorrent.conf` 配置（默认含 ngosang/trackerslist 与
-XIU2/TrackersListCollection 列表）。种子内与视频同名的字幕（下载完整后）会自动加载，
-多语言全加载、中文优先。详细部署见 [`doc/webtorrent.md`](doc/webtorrent.md)。
+XIU2/TrackersListCollection 列表）。种子内与视频同名的字幕与音轨文件（下载完整后）会自动加载，
+多语言全加载、中文字幕优先。详细部署见 [`doc/webtorrent.md`](doc/webtorrent.md)。
 
 ---
 

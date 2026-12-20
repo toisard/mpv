@@ -145,6 +145,8 @@ function startPlayback() {
     const fileUrl = (file) => `http://localhost:${port}/webtorrent/${torrent.infoHash}/${file.path.replace(/\\/g, '/').split('/').map(encodeURI).join('/')}`;
     // 字幕扩展名（与 mpv 的 sub-auto-exts 默认值一致）
     const SUB_EXTS = new Set(['ass', 'idx', 'lrc', 'mks', 'pgs', 'rt', 'sbv', 'scc', 'smi', 'srt', 'srv3', 'ssa', 'sub', 'sup', 'utf', 'utf-8', 'utf8', 'vtt', 'ytt']);
+    // 纯音频扩展名：作为音频轨独立处理（不进入播放列表，按名称匹配视频后作为外部音轨添加）
+    const AUDIO_EXTS = new Set(['aac', 'ac3', 'aif', 'aiff', 'alac', 'amr', 'ape', 'dts', 'eac3', 'flac', 'm4a', 'mka', 'mp2', 'mp3', 'oga', 'ogg', 'opus', 'wav', 'wma']);
     // 非媒体文件（图片/文本/附件等）不加入播放列表
     const MEDIA_EXTS = new Set(['3g2', '3gp', 'aac', 'ac3', 'aif', 'aiff', 'alac', 'amr', 'ape', 'asf', 'avi', 'dts', 'eac3', 'flac', 'flv', 'm2ts', 'm4a', 'm4v', 'mka', 'mkv', 'mov', 'mp2', 'mp3', 'mp4', 'mpe', 'mpeg', 'mpg', 'mts', 'oga', 'ogg', 'ogm', 'ogv', 'opus', 'rm', 'rmvb', 'ts', 'vob', 'wav', 'webm', 'wma', 'wmv', 'wtv']);
     const fileExt = (name) => {
@@ -153,37 +155,52 @@ function startPlayback() {
     };
     const fileStem = (name) => name.replace(/\.[^./\\]+$/, '').toLowerCase();
     const isSubtitle = (file) => SUB_EXTS.has(fileExt(file.name));
+    const isAudio = (file) => AUDIO_EXTS.has(fileExt(file.name));
+    const isVideo = (file) => MEDIA_EXTS.has(fileExt(file.name)) && !isAudio(file);
     const allFiles = [...torrent.files];
-    // 播放列表只放媒体文件，字幕单独处理（否则会被当作无法播放的播放项）
-    const mediaFiles = allFiles.filter(f => MEDIA_EXTS.has(fileExt(f.name))).sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    const subFiles = allFiles.filter(isSubtitle);
-    const playlist = mediaFiles.length ? mediaFiles.map(fileUrl) : allFiles.filter(f => !isSubtitle(f)).map(fileUrl);
-    void (jsonIpc.command('script-message-to', 'webtorrent', 'playlist', JSON.stringify(playlist)));
-    // 只为名称匹配的字幕对应到视频；字幕下载完整后才通知 mpv 添加字幕
-    for (const sub of subFiles) {
-        const subStem = fileStem(sub.name);
-        const video = mediaFiles.find(m => {
-            const ms = fileStem(m.name);
-            return subStem === ms || subStem.startsWith(ms + '.') || subStem.startsWith(ms + '-');
-        });
-        if (!video) {
-            log('字幕名称不匹配任何视频，已忽略：', sub.name);
-            continue;
-        }
-        const notify = () => {
-            log('字幕已下载完成：', sub.name);
-            void (jsonIpc.command('script-message-to', 'webtorrent', 'subtitle', JSON.stringify({ media: fileUrl(video), url: fileUrl(sub), name: sub.name })));
-        };
-        // 加快字幕下载（提高选择优先级）
-        try {
-            sub.select(1);
-        } catch (_) { }
-        if (sub.done || sub.progress >= 1) {
-            notify();
-        } else {
-            sub.once('done', notify);
-        }
+    // 播放列表只放视频/容器文件，字幕与音频单独处理（否则会被当作无法播放的播放项）
+    let playlistFiles = allFiles.filter(isVideo).sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    if (!playlistFiles.length) {
+        // 种子里没有视频时退回：非字幕媒体文件（含音频）
+        playlistFiles = allFiles.filter(f => MEDIA_EXTS.has(fileExt(f.name))).sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
     }
+    if (!playlistFiles.length) {
+        playlistFiles = allFiles.filter(f => !isSubtitle(f));
+    }
+    const mediaFiles = playlistFiles;
+    const subFiles = allFiles.filter(isSubtitle);
+    const audioFiles = allFiles.filter(f => isAudio(f) && !mediaFiles.includes(f));
+    const playlist = mediaFiles.map(fileUrl);
+    void (jsonIpc.command('script-message-to', 'webtorrent', 'playlist', JSON.stringify(playlist)));
+    // 只为名称匹配的文件（字幕/音轨）对应到视频；文件下载完整后才通知 mpv 添加
+    const attachFiles = (files, messageName, kindLabel) => {
+        for (const file of files) {
+            const stem = fileStem(file.name);
+            const video = mediaFiles.find(m => {
+                const ms = fileStem(m.name);
+                return stem === ms || stem.startsWith(ms + '.') || stem.startsWith(ms + '-');
+            });
+            if (!video) {
+                log(kindLabel + '名称不匹配任何视频，已忽略：', file.name);
+                continue;
+            }
+            const notify = () => {
+                log(kindLabel + '已下载完成：', file.name);
+                void (jsonIpc.command('script-message-to', 'webtorrent', messageName, JSON.stringify({ media: fileUrl(video), url: fileUrl(file), name: file.name })));
+            };
+            // 加快下载（提高选择优先级）
+            try {
+                file.select(1);
+            } catch (_) { }
+            if (file.done || file.progress >= 1) {
+                notify();
+            } else {
+                file.once('done', notify);
+            }
+        }
+    };
+    attachFiles(subFiles, 'subtitle', '字幕');
+    attachFiles(audioFiles, 'audio', '音轨');
 }
 function sendOverlay() {
     const B = (text) => '{\\b1}' + text + '{\\b0}';
@@ -231,7 +248,26 @@ function sendOverlay() {
             }
         }
     }
+    // 文件列表：所有文件及各自下载进度（浮层激活时显示）
+    // 整块用等宽字体 + ASS 硬空格（\h）对各列，保证列对齐；同时修复无标记行的列位置
+    const displayWidth = (text) => [...text].reduce((sum, ch) => sum + (ch.codePointAt(0) < 0x80 ? 1 : 2), 0);
+    const nameWidth = Math.max(...torrent.files.map(f => displayWidth(f.name)), 0);
+    const sizeWidth = Math.max(...torrent.files.map(f => formatNumber(f.length, 'B', 2).length), 0);
+    const fileLines = [];
+    for (const file of torrent.files) {
+        const p = Math.floor(Math.max(Math.min(file.progress || 0, 1), 0) * 1000) / 10;
+        const pct = p === 100 ? '100%' : p.toFixed(1) + '%';
+        // 未完成的文件用“\h”占位，保证名字起始列一致
+        const done = file.done ? '\u2713' : '\\h';
+        const pad = '\\h'.repeat(Math.max(nameWidth - displayWidth(file.name), 0) + 2);
+        const pctPad = '\\h'.repeat(Math.max(6 - pct.length, 0));
+        const sizeStr = formatNumber(file.length, 'B', 2);
+        const sizePad = '\\h'.repeat(Math.max(sizeWidth - sizeStr.length, 0));
+        fileLines.push(`${done}${'\\h'}${raw(file.name)}${pad}${pctPad}${pct}${'\\h'.repeat(2)}${sizePad}${sizeStr}`);
+    }
+    const filesText = `{\\b1}所有文件：{\\b0}\\N{\\fn${options.font_mono}}${fileLines.join('\\N')}`;
     void (jsonIpc.command('script-message-to', 'webtorrent', 'osd-data', assStart + textStyle + lines.join('\n') + assStop));
+    void (jsonIpc.command('script-message-to', 'webtorrent', 'files-data', assStart + textStyle + filesText + assStop));
 }
 function formatNumber(value, unit, fractionDigits = 0) {
     value = value || 0;
