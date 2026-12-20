@@ -9,7 +9,7 @@
 --   mpv sort-size:.            # 按大小
 --   mpv sort-name-:.           # 末尾 - 表示倒序；+ 表示正序
 --
--- 配置：portable_config/script-opts/sort.conf
+-- 配置：portable_config/script-opts/filesorting.conf
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -23,7 +23,7 @@ local options = {
     always_sort = "yes", -- 直接打开普通目录时是否也按配置排序
     sort_playlist = "yes", -- 打开单个文件自动生成同目录播放列表时，重排播放列表
 }
-mp_options.read_options(options, "sort")
+mp_options.read_options(options, "filesorting")
 
 local function to_bool(v, default)
     if type(v) == "boolean" then
@@ -91,7 +91,7 @@ end
 
 local sort_key = tostring(options.default_sort or DEFAULT_SORT):lower()
 if not VALID_SORT[sort_key] then
-    msg.warn(string.format("sort.conf: 无效的 default_sort=%q，使用 name", tostring(options.default_sort)))
+    msg.warn(string.format("filesorting.conf: 无效的 default_sort=%q，使用 name", tostring(options.default_sort)))
     sort_key = DEFAULT_SORT
 end
 local default_descending = to_bool(options.descending, false)
