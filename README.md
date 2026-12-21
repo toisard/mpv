@@ -18,7 +18,6 @@ mpv/
 ├─ portable_config/                 # 便携配置（mpv 启动时自动加载）
 │  ├─ mpv.conf                      # 主配置
 │  ├─ input.conf                    # 快捷键
-│  ├─ menu.conf                     # 右键上下文菜单（中文）
 │  ├─ obs.conf                      # OSD / OSC 外观
 │  ├─ watch.conf                    # 续播、观看历史
 │  ├─ screenshot.conf  fonts.conf   # 截图、字体
@@ -52,7 +51,7 @@ mpv/
 
 | 类别 | 路径 |
 |---|---|
-| 主配置 | `portable_config/{mpv,input,menu,obs,watch,screenshot,fonts}.conf` |
+| 主配置 | `portable_config/{mpv,input,obs,watch,screenshot,fonts}.conf` |
 | 插件配置 | `portable_config/script-opts/thumbpreview.conf`、`portable_config/script-opts/audioviz.conf` |
 | 脚本 | `portable_config/scripts/*.lua`、`portable_config/scripts/webtorrent.js` |
 | C 插件二进制 | `portable_config/scripts/thumbpreview.dll`、`portable_config/scripts/audioviz.dll`、`portable_config/scripts/openfile.dll` |
@@ -98,7 +97,7 @@ mpv/
 | `i` / `Ctrl+i` | 临时 / 常驻显示统计信息 |
 | `l` | A-B 循环 |
 | `` ` `` | 命令控制台 |
-| `m` / 右键 | 显示菜单（中文，`zh_select.lua`） |
+| `m` / 右键 | 显示菜单 |
 | `Ctrl+t / d / f / p / s` | 复制 时间 / 时长 / 文件名 / 完整路径 / 当前字幕到剪贴板 |
 | `1` `2` `3` `0` | 切换着色器预设、清除着色器 |
 | `Alt+1` ~ `Alt+5` | 开启 VapourSynth 插帧（MVTools LQ/MQ/HQ、SVPFlow MQ、RIFE） |
