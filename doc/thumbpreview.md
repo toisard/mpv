@@ -1,8 +1,8 @@
 # 进度条缩略图预览（C 插件 thumbpreview）
 
-由 `portable_config/plugins/thumbpreview.dll` 提供，在 `portable_config/mpv.conf` 中通过
-`script="~~/plugins/thumbpreview.dll"` 加载。纯 C mpv cplugin，**不链接 FFmpeg、不依赖 Lua、
-不调用外部 `ffmpeg.exe`、不做后台生成、不写磁盘缓存**。
+由 `portable_config/scripts/thumbpreview.dll` 提供，放在 mpv 的 `scripts` 目录中随 mpv 启动
+自动加载（无需在 `mpv.conf` 中显式写 `script=`）。纯 C mpv cplugin，**不链接 FFmpeg、不依赖
+Lua、不调用外部 `ffmpeg.exe`、不做后台生成、不写磁盘缓存**。
 当前版本 `0.6.5`。
 
 ## 工作方式
@@ -151,9 +151,9 @@
 .tmp/w64devkit/bin/make.exe -C .src/cplugin/thumbpreview CC=../../../.tmp/w64devkit/bin/gcc.exe
 ```
 
-构建后 DLL 输出到 `portable_config/plugins/thumbpreview.dll`，约 108 KB
+构建后 DLL 输出到 `portable_config/scripts/thumbpreview.dll`，约 108 KB
 （仅依赖 KERNEL32/msvcrt，不再静态链接 FFmpeg）。
-该 DLL 为本地构建产物（不入库）；缺少 DLL 时 `mpv.conf` 的 `script` 会报加载错误，可注释该行。
+该 DLL 随仓库提交；缺少 DLL 时 mpv 不会加载该插件。
 
 ## 许可
 

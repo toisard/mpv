@@ -16,19 +16,21 @@ mpv/
 ├─ mpv.exe  mpv.com                 # 播放器（不入库）
 ├─ ffmpeg.exe  yt-dlp.exe  deno.exe # 辅助工具（不入库；缩略图插件已不使用 ffmpeg.exe）
 ├─ portable_config/                 # 便携配置（mpv 启动时自动加载）
-│  ├─ mpv.conf                      # 主配置（含缩略图插件 script=）
+│  ├─ mpv.conf                      # 主配置
 │  ├─ input.conf                    # 快捷键
 │  ├─ menu.conf                     # 右键上下文菜单（中文）
 │  ├─ obs.conf                      # OSD / OSC 外观
 │  ├─ watch.conf                    # 续播、观看历史
 │  ├─ screenshot.conf  fonts.conf   # 截图、字体
-│  ├─ plugins/thumbpreview.dll      # 缩略图 C 插件（本地构建产物，不入库）
-│  ├─ plugins/audioviz.dll          # 音频垂直条可视化 C 插件（本地构建产物，不入库）
-│  ├─ plugins/openfile.dll          # 系统文件对话框 C 插件（本地构建产物，不入库）
-│  ├─ plugins/openfile-dialog.exe   # 系统文件对话框 helper（本地构建产物，不入库）
 │  ├─ script-opts/thumbpreview.conf # 缩略图插件配置
 │  ├─ script-opts/audioviz.conf     # 音频可视化插件配置
-│  ├─ scripts/                      # Lua / JS 脚本（含 webtorrent.js）
+│  ├─ scripts/                      # 自动加载的 Lua / JS 脚本与 C 插件
+│  │  ├─ *.lua  webtorrent.js       # Lua / JS 脚本
+│  │  ├─ thumbpreview.dll           # 缩略图 C 插件
+│  │  ├─ audioviz.dll               # 音频垂直条可视化 C 插件
+│  │  ├─ openfile.dll               # 系统文件对话框 C 插件
+│  │  └─ openfile-helper/           # 系统文件对话框 helper 子目录（本地构建产物，不入库）
+│  │     └─ openfile-dialog.exe
 │  ├─ vs/                           # VapourSynth 插帧脚本（不入库）
 │  ├─ shaders/                      # 370 个 GLSL 着色器 + 每目录说明文档
 │  └─ fonts/  cache/  logs/  screenshots/
@@ -53,6 +55,7 @@ mpv/
 | 主配置 | `portable_config/{mpv,input,menu,obs,watch,screenshot,fonts}.conf` |
 | 插件配置 | `portable_config/script-opts/thumbpreview.conf`、`portable_config/script-opts/audioviz.conf` |
 | 脚本 | `portable_config/scripts/*.lua`、`portable_config/scripts/webtorrent.js` |
+| C 插件二进制 | `portable_config/scripts/thumbpreview.dll`、`portable_config/scripts/audioviz.dll`、`portable_config/scripts/openfile.dll` |
 | 脚本配置 | `portable_config/script-opts/filesorting.conf`、`portable_config/script-opts/progressbar.conf`、`portable_config/script-opts/webtorrent.conf` |
 | 着色器文档 | `portable_config/shaders/README.md`、`portable_config/shaders/*/README.md` |
 | 文档 | `README.md`、`doc/vapoursynth.md`、`doc/thumbpreview.md`、`doc/audioviz.md`、`doc/openfile.md`、`doc/webtorrent.md`、`doc/mpv-manual-zh.md`、`doc/mpv-manual-stable.md`、`doc/mpv-manual/**` |
@@ -60,7 +63,7 @@ mpv/
 | 插件源码 | `.src/cplugin/thumbpreview/`、`.src/cplugin/audioviz/`、`.src/cplugin/openfile/` 下的源码/Makefile/mpv/client.h |
 | WebTorrent 源码 | `.src/webtorrent-mpv-hook/`（`webtorrent.js`、`webtorrent.node.js`、`package.json`、`sync.mjs`） |
 
-**不入库**：`mpv.exe` 等二进制、`portable_config/plugins/thumbpreview.dll`、`portable_config/plugins/audioviz.dll`、`portable_config/plugins/openfile.dll`、`portable_config/plugins/openfile-dialog.exe`、`*.glsl` 着色器本体、
+**不入库**：`mpv.exe` 等二进制、`portable_config/scripts/openfile-helper/openfile-dialog.exe`、`*.glsl` 着色器本体、
 `portable_config/vs/` 插帧脚本、`vapoursynth/` 运行时、日志/缓存/截图/字体、
 `.tmp/`（含编译工具链）、`.refs/`、`.backup/`、`.test/`。
 
@@ -169,7 +172,7 @@ RIFE 需要 `vs/plugins/`（`librife.dll`、`MiscFilters.dll`）与 `vs/models/r
 
 ### 系统文件对话框
 
-由纯 C 插件 `openfile.dll` 实现：通过同目录的 `openfile-dialog.exe`（独立进程，ACP=936）
+由纯 C 插件 `openfile.dll` 实现：通过 `portable_config/scripts/openfile-helper/` 下的 `openfile-dialog.exe`（独立进程，ACP=936）
 弹出 Windows `IFileOpenDialog` 系统对话框，支持打开媒体文件（可多选）、添加字幕、添加音轨；
 helper 进程避免 mpv 的 UTF-8 代码页导致 `desktop.ini` 中 GBK 本地化文件夹名乱码。
 初始目录为当前用户的 Videos 目录（不记忆上次位置）。快捷键 `Ctrl+o`（打开）、

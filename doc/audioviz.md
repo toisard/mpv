@@ -1,8 +1,8 @@
 # 音频垂直条可视化（C 插件 audioviz）
 
-由 `portable_config/plugins/audioviz.dll` 提供，在 `portable_config/mpv.conf` 中通过
-`script="~~/plugins/audioviz.dll"` 加载。纯 C mpv cplugin，不链接 FFmpeg、不调用外部
-`ffmpeg.exe`、不写磁盘缓存；仅对**纯音频文件**生效（视频文件或带视频轨道的文件不显示）。
+由 `portable_config/scripts/audioviz.dll` 提供，放在 mpv 的 `scripts` 目录中随 mpv 启动
+自动加载（无需在 `mpv.conf` 中显式写 `script=`）。纯 C mpv cplugin，不链接 FFmpeg、不调用
+外部 `ffmpeg.exe`、不写磁盘缓存；仅对**纯音频文件**生效（视频文件或带视频轨道的文件不显示）。
 当前版本 `1.0.2`。
 
 ## 工作方式
@@ -101,8 +101,8 @@
 .tmp/w64devkit/bin/make.exe -C .src/cplugin/audioviz CC=../../../.tmp/w64devkit/bin/gcc.exe
 ```
 
-构建后 DLL 输出到 `portable_config/plugins/audioviz.dll`（约 140 KB，仅依赖 KERNEL32/msvcrt）。
-该 DLL 为本地构建产物（不入库）；缺少 DLL 时 `mpv.conf` 的 `script` 会报加载错误，可注释该行。
+构建后 DLL 输出到 `portable_config/scripts/audioviz.dll`（约 140 KB，仅依赖 KERNEL32/msvcrt）。
+该 DLL 随仓库提交；缺少 DLL 时 mpv 不会加载该插件。
 
 ## 许可
 

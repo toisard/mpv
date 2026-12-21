@@ -1,12 +1,13 @@
 # 系统文件对话框（C 插件 openfile）
 
-由 `portable_config/plugins/openfile.dll` 提供，在 `portable_config/mpv.conf` 中通过
-`script="~~/plugins/openfile.dll"` 加载。纯 C mpv cplugin，不链接 FFmpeg、不依赖 Lua、
+由 `portable_config/scripts/openfile.dll` 提供，放在 mpv 的 `scripts` 目录中随 mpv 启动
+自动加载（无需在 `mpv.conf` 中显式写 `script=`）。纯 C mpv cplugin，不链接 FFmpeg、不依赖 Lua、
 不写磁盘缓存；仅支持较新的 Windows（使用 COM `IFileOpenDialog`）。当前版本 `1.1.1`。
 
-对话框由同目录的 `portable_config/plugins/openfile-dialog.exe` 弹出（不带 UTF-8 清单的
-独立进程，ACP=936）。这样可以正常显示 `desktop.ini` 中以 GBK 编码的本地化文件夹名
-（如 `application` 下的目录），避免 mpv 的 `activeCodePage=UTF-8` 导致的中文乱码。
+对话框由 `portable_config/scripts/openfile-helper/openfile-dialog.exe` 弹出（放在 `scripts`
+子目录中，避免被 mpv 当作脚本扫描；不带 UTF-8 清单的独立进程，ACP=936）。这样可以正常显示
+`desktop.ini` 中以 GBK 编码的本地化文件夹名（如 `application` 下的目录），避免 mpv 的
+`activeCodePage=UTF-8` 导致的中文乱码。
 
 ## 功能
 
@@ -65,10 +66,11 @@ Alt+a script-message-to openfile openfile-audio # 添加音轨
 .tmp/w64devkit/bin/make.exe -C .src/cplugin/openfile CC=../../../.tmp/w64devkit/bin/gcc.exe
 ```
 
-构建产物输出到 `portable_config/plugins/`：`openfile.dll`（约 110 KB，链接
-`ole32/uuid/shlwapi/user32`）与 `openfile-dialog.exe`（约 580 KB）。两者均为本地构建
-产物（不入库）。缺少 `openfile.dll` 时 `mpv.conf` 的 `script` 会报加载错误，可注释该行；
-缺少 `openfile-dialog.exe` 时对话框无法弹出，OSD 会提示“无法启动文件对话框”。
+构建产物输出到 `portable_config/scripts/`：`openfile.dll`（约 110 KB，链接
+`ole32/uuid/shlwapi/user32`）与 `openfile-helper/openfile-dialog.exe`（约 580 KB）。
+`openfile.dll` 随仓库提交；`openfile-dialog.exe` 为本地构建产物（不入库）。
+缺少 `openfile.dll` 时 mpv 不会加载该插件；缺少 `openfile-dialog.exe`
+时对话框无法弹出，OSD 会提示“无法启动文件对话框”。
 
 ## 许可
 

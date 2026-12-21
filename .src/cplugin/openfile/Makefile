@@ -3,9 +3,9 @@ ROOT ?= ../../..
 CFLAGS ?= -O2 -Wall -Wextra -std=c11 -I.
 LDFLAGS ?= -static-libgcc
 LDLIBS ?= -lole32 -luuid -lshlwapi -luser32
-PLUGIN_DIR ?= $(ROOT)/portable_config/plugins
-TARGET_DLL ?= $(PLUGIN_DIR)/openfile.dll
-TARGET_EXE ?= $(PLUGIN_DIR)/openfile-dialog.exe
+SCRIPTS_DIR ?= $(ROOT)/portable_config/scripts
+TARGET_DLL ?= $(SCRIPTS_DIR)/openfile.dll
+TARGET_EXE ?= $(SCRIPTS_DIR)/openfile-helper/openfile-dialog.exe
 
 all: $(TARGET_DLL) $(TARGET_EXE)
 

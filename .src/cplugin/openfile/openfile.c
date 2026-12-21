@@ -3,8 +3,8 @@
  *
  * Windows file dialog helper for mpv:
  *   - 三个动作：打开媒体文件（可多选）、添加字幕、添加音轨
- *   - 收到 script-message-to openfile <action> 后，后台线程启动同目录的
- *     openfile-dialog.exe 弹出系统文件对话框（独立进程 ACP=936，避免 mpv 的
+ *   - 收到 script-message-to openfile <action> 后，后台线程启动 DLL 同目录下
+ *     openfile-helper\openfile-dialog.exe 弹出系统文件对话框（独立进程 ACP=936，避免 mpv 的
  *     activeCodePage=UTF-8 导致 desktop.ini 中 GBK 名称乱码）
  *   - 后台线程读取结果后经队列交给脚本线程，由脚本线程执行 mpv 命令（不阻塞事件循环）
  *   - 纯 C，不依赖 FFmpeg/Lua，不写磁盘缓存
@@ -166,8 +166,8 @@ static void locate_helper(void)
     if (!slash)
         return;
     *slash = L'\0';
-    swprintf(g_helper_path, OPENFILE_PATH_CAP, L"%ls\\openfile-dialog.exe",
-             path);
+    swprintf(g_helper_path, OPENFILE_PATH_CAP,
+             L"%ls\\openfile-helper\\openfile-dialog.exe", path);
 }
 
 /* ------------------------------------------------------------------------- */
