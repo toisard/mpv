@@ -102,7 +102,7 @@
 ```
 
 构建后 DLL 输出到 `portable_config/scripts/audioviz.dll`（约 140 KB，仅依赖 KERNEL32/msvcrt）。
-该 DLL 随仓库提交；缺少 DLL 时 mpv 不会加载该插件。
+该 DLL 为本地构建产物（不入库）；缺少 DLL 时 mpv 不会加载该插件。
 
 ## 许可
 

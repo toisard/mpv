@@ -15,10 +15,6 @@
 
 !portable_config/scripts/*.lua
 !portable_config/scripts/webtorrent.js
-# C 插件 DLL 随仓库提交
-!portable_config/scripts/thumbpreview.dll
-!portable_config/scripts/audioviz.dll
-!portable_config/scripts/openfile.dll
 !portable_config/script-opts/thumbpreview.conf
 !portable_config/script-opts/audioviz.conf
 !portable_config/script-opts/filesorting.conf

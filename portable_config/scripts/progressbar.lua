@@ -193,8 +193,3 @@ mp.register_script_message("progressbar-toggle", function(arg)
     end
     mp.osd_message("progressbar: " .. (enabled and "enabled" or "disabled"), 1.5)
 end)
-
-msg.info(string.format("progressbar loaded: enabled=%s height=%d played=%s rest=%s",
-    tostring(enabled), bar_height,
-    parse_color(options.played_color, "3A8DFF"),
-    parse_color(options.rest_color, "FFFFFF")))

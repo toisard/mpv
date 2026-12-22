@@ -117,7 +117,3 @@ end)
 mp.register_script_message("status", function()
     show_status()
 end)
-
-msg.info(string.format("loaded (audio-exclusive=%s, ao=%s)",
-    is_exclusive() and "yes" or "no",
-    tostring(mp.get_property("current-ao") or "none")))

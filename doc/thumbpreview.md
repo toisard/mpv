@@ -153,7 +153,7 @@ Lua、不调用外部 `ffmpeg.exe`、不做后台生成、不写磁盘缓存**�
 
 构建后 DLL 输出到 `portable_config/scripts/thumbpreview.dll`，约 108 KB
 （仅依赖 KERNEL32/msvcrt，不再静态链接 FFmpeg）。
-该 DLL 随仓库提交；缺少 DLL 时 mpv 不会加载该插件。
+该 DLL 为本地构建产物（不入库）；缺少 DLL 时 mpv 不会加载该插件。
 
 ## 许可
 
