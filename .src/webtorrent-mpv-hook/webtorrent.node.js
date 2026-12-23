@@ -68,12 +68,27 @@ class MpvIpcClient {
 process.title = 'webtorrent-mpv-hook';
 process.on('SIGINT', exit);
 process.on('SIGTERM', exit);
-process.on('uncaughtException', error);
-// 注意：bittorrent-tracker 的 http-tracker 在响应体读完后会调用 controller.abort()，
-// Node 原生 fetch（undici）+ gzip 响应会在内部 pipeline 完成时产生一个未处理的 AbortError；
-// 这不是真正的错误，忽略它，否则进程会被下面的 unhandledRejection 处理退出
+// 忽略 tracker HTTP 请求的瞬时网络错误，避免 Node 进程退出导致本地 HTTP 流中断：
+// - 超时/中止：AbortError / TimeoutError
+// - 读取响应体时连接被对端关闭：undici 的 TypeError: terminated（cause.code=UND_ERR_SOCKET 等）
+// - bittorrent-tracker 在响应体读完后会调用 controller.abort()，也会产生类似错误
+function isIgnorableRejection(reason) {
+    if (!reason) return false;
+    const name = reason.name;
+    if (name === 'AbortError' || name === 'TimeoutError') return true;
+    if (reason instanceof TypeError && reason.message === 'terminated') return true;
+    const code = reason.code || (reason.cause && reason.cause.code);
+    return code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CLOSED' ||
+        code === 'UND_ERR_ABORTED' || code === 'ECONNRESET' || code === 'EPIPE';
+}
+process.on('uncaughtException', (err) => {
+    if (isIgnorableRejection(err)) {
+        return;
+    }
+    error(err);
+});
 process.on('unhandledRejection', (reason) => {
-    if (reason && reason.name === 'AbortError') {
+    if (isIgnorableRejection(reason)) {
         return;
     }
     error(reason);
@@ -110,11 +125,12 @@ let currentFile;
 // 播放位置（秒）与当前文件时长（秒），每 500ms 从 mpv 读取
 let currentTimePos = 0;
 let currentDuration = 0;
-// 浮层下载速度：按实际内容进度（torrent.downloaded）在最近几秒的滑动窗口内采样。
-// 不用 torrent.downloadSpeed：它统计 peer 连接上的全部原始字节（含协议消息），
-// 完成后做种时仍会因对方的 request/have 等消息显示几百 B/s。
+// 浮层下载/上传速度：按实际流量计数（torrent.downloaded / torrent.uploaded）在最近几秒的
+// 滑动窗口内采样。不用 torrent.downloadSpeed / uploadSpeed：它们统计 peer 连接上的全部原始
+// 协议字节（含协议消息），完成后做种时仍会因对方的 request/have 等消息显示几百 B/s。
 let payloadDownloadSpeed = 0;
-// [{ t: 毫秒时间戳, bytes: torrent.downloaded }] 滑动窗口采样
+let payloadUploadSpeed = 0;
+// [{ t: 毫秒时间戳, downloaded, uploaded }] 滑动窗口采样
 const payloadSpeedSamples = [];
 const PAYLOAD_SPEED_WINDOW_MS = 5000;
 let overlayWasReady = false;
@@ -918,21 +934,18 @@ function sendOverlay() {
     const bar = buildProgressBar(torrent.pieces);
     const progress = Math.floor(Math.max(Math.min(torrent.progress, 1), 0) * 1000) / 10;
     const downloadedBytes = torrent.downloaded || 0;
+    const uploadedBytes = torrent.uploaded || 0;
     const now = Date.now();
     if (!torrent.ready || !overlayWasReady) {
         // 元数据/本地缓存校验阶段 bitfield 逐步置位不是网络下载，重置基线
         overlayWasReady = !!(torrent.ready);
         payloadDownloadSpeed = 0;
+        payloadUploadSpeed = 0;
         payloadSpeedSamples.length = 0;
-        payloadSpeedSamples.push({ t: now, bytes: downloadedBytes });
-    }
-    else if (torrent.done || (torrent.length > 0 && downloadedBytes >= torrent.length)) {
-        payloadDownloadSpeed = 0;
-        payloadSpeedSamples.length = 0;
-        payloadSpeedSamples.push({ t: now, bytes: downloadedBytes });
+        payloadSpeedSamples.push({ t: now, downloaded: downloadedBytes, uploaded: uploadedBytes });
     }
     else {
-        payloadSpeedSamples.push({ t: now, bytes: downloadedBytes });
+        payloadSpeedSamples.push({ t: now, downloaded: downloadedBytes, uploaded: uploadedBytes });
         while (payloadSpeedSamples.length > 2 &&
             now - payloadSpeedSamples[0].t > PAYLOAD_SPEED_WINDOW_MS) {
             payloadSpeedSamples.shift();
@@ -941,19 +954,20 @@ function sendOverlay() {
         const dt = (now - first.t) / 1000;
         if (dt > 0.1) {
             // 用窗口平均值而非 500ms 瞬时增量：块到达是突发的，瞬时值会在 0 和峰值间跳动
-            payloadDownloadSpeed = Math.max(0, downloadedBytes - first.bytes) / dt;
+            payloadDownloadSpeed = Math.max(0, downloadedBytes - first.downloaded) / dt;
+            payloadUploadSpeed = Math.max(0, uploadedBytes - first.uploaded) / dt;
         }
     }
     const downloaded = formatNumber(downloadedBytes, 'B', 2);
-    const uploaded = formatNumber(torrent.uploaded, 'B', 2);
+    const uploaded = formatNumber(uploadedBytes, 'B', 2);
     const size = formatNumber(torrent.length, 'B', 2);
     const remainingMs = !torrent.done && payloadDownloadSpeed > 0 && torrent.length > downloadedBytes
         ? ((torrent.length - downloadedBytes) / payloadDownloadSpeed) * 1000
         : 0;
     const timeRemaining = Number.isFinite(remainingMs) && remainingMs > 0 ? formatDuration(remainingMs) : '';
     const download = formatNumber(payloadDownloadSpeed, 'B', 2) + '/s';
-    const upload = formatNumber(torrent.uploadSpeed, 'B', 2) + '/s';
-    const ratio = torrent.downloaded > 0 ? torrent.uploaded / torrent.downloaded : 0;
+    const upload = formatNumber(payloadUploadSpeed, 'B', 2) + '/s';
+    const ratio = downloadedBytes > 0 ? uploadedBytes / downloadedBytes : 0;
     const trackerStats = getTrackerStats();
     const lines = [
         `${B('种子：')}  ${raw(torrent.name ?? torrent.infoHash ?? '')}`,

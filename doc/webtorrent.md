@@ -158,8 +158,9 @@ mpv 的 `read_options` 每项必须单行 `key=value`；tracker 列表用逗号�
 2. **tracker 注入**：启动时先用静态 `options.trackers` 立即 `client.add(..., { announce })` 启动，
    同时后台拉取 `options.tracker_lists` 的 tracker 列表，合并去重后更新 `torrent.announce` 并重建
    `torrent.discovery`（不阻塞启动；拉取失败不影响已有静态列表）。
-   bittorrent-tracker 的 http-tracker 对 gzip 响应会在读完响应体后 `abort()`，Node 原生 fetch 下会产生
-   未处理的 `AbortError`，已在 `unhandledRejection` 中忽略。
+   bittorrent-tracker 的 http-tracker 在读取响应体时连接被中断/超时会抛出未处理错误
+   （`AbortError`、`TimeoutError` 或 undici 的 `TypeError: terminated`，如 `UND_ERR_SOCKET`），
+   已在 `unhandledRejection` 中统一忽略，避免 Node 进程退出导致本地 HTTP 流中断、mpv 回退 yt-dlp 失败。
 3. **浮层内容**：日志/浮层汉化；剩余时间按 `ms/s/min/h/d` 格式化；新增
    `Tracker： 已响应数/总数` 行（监听 tracker client 的 `update` 事件，收到 announce 响应即计入已连接）。
 4. **字幕/音轨处理**：播放列表只放视频容器文件（无视频时退回媒体文件，再退回非字幕文件）；
@@ -183,10 +184,11 @@ mpv 的 `read_options` 每项必须单行 `key=value`；tracker 列表用逗号�
    若 seek 目标落在阻塞分片附近（按时间线性粗估字节位置，±2 个分片）且该分片下载仍在推进
    （`piece.missing` 持续减少，停滞 <3 秒），则先等待分片下完让读操作自然解除阻塞，不主动断开
    （避免 416 让 FFmpeg 进入 sticky EOF，导致目标分片下好后 seek 仍失败）。
-7. **浮层下载速度采样**：不用 `torrent.downloadSpeed`（统计 peer 连接上的全部原始协议字节，
-   种子完成后做种仍会显示几百 B/s），改为每 500ms 采样 `torrent.downloaded`（只统计实际内容字节），
-   用最近 5 秒滑动窗口内的平均增量计算速度；`torrent.ready` 之前不计入，
-   `torrent.done` / 已下载量达到总大小时强制归零。剩余时间同样用该速度计算。
+7. **浮层下载/上传速度采样**：不用 `torrent.downloadSpeed` / `torrent.uploadSpeed`
+   （统计 peer 连接上的全部原始协议字节，种子完成后做种仍会显示几百 B/s），改为每 500ms
+   采样 `torrent.downloaded` / `torrent.uploaded` 累计流量，用最近 5 秒滑动窗口内的平均增量
+   计算实际下载/上传速度；`torrent.ready` 之前不计入，完成后不强制归零（无实际流量时自然为 0，
+   做种上传时显示真实上传速度）。剩余时间同样用该下载速度计算。
 8. **禁用 5 秒 choke 断连启发式**：webtorrent 的 `onChokeTimeout` 会断开被 choke 超过 5 秒且仍感兴趣的
    连接（条件使用 `_numQueued`）。合并大量 tracker + DHT/PEX 的公共 swarm 中排队 peer 数长期较大，
    条件恒成立，导致节点数锯齿状跳动（如 16~22 来回跳）并反复丢弃即将上传的节点。
